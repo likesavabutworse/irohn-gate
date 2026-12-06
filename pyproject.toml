@@ -2,10 +2,14 @@
 name = "irohn-gate"
 version = "0.1.0"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "h11>=0.16.0",
+    "iroh>=1.2.0",
+]
 
 [dependency-groups]
 dev = [
+    "pytest>=9.2.0",
     "ruff>=0.17.6",
     "ty>=1.2.0",
 ]
@@ -19,3 +23,16 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "S"]
 
 [tool.ty.rules]
 all = "error"
+
+[project.scripts]
+irohn-gate = "irohn_gate.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]

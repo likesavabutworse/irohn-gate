@@ -1,0 +1,85 @@
+"""In-cluster gateway: accept iroh connections, authorize by EndpointId, proxy to the API server."""
+
+import asyncio
+import logging
+from collections import defaultdict
+from collections.abc import Coroutine
+
+import iroh
+
+from .allowlist import AllowlistStore
+from .proto import ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED
+from .proxy import Upstream, serve_http
+from .streams import wrap_bi
+
+log = logging.getLogger(__name__)
+
+
+class Gateway:
+    def __init__(self, endpoint: iroh.Endpoint, allowlist: AllowlistStore, upstream: Upstream):
+        self._endpoint = endpoint
+        self._allowlist = allowlist
+        self._upstream = upstream
+        self._conns: defaultdict[str, set[iroh.Connection]] = defaultdict(set)
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def revoke(self, client_ids: set[str]) -> None:
+        """Close every open connection of the given keys. Called when the allowlist changes."""
+        for client_id in client_ids:
+            for conn in list(self._conns.get(client_id, ())):
+                log.warning("revoking connection of %s", client_id[:8])
+                conn.close(CLOSE_REVOKED, b"revoked")
+
+    def _spawn(self, coro: Coroutine[None, None, None]) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def run(self) -> None:
+        """Accept connections until the endpoint closes."""
+        log.info("gateway listening, endpoint id %s", self._endpoint.id())
+        watcher = asyncio.create_task(self._allowlist.watch())
+        try:
+            while (incoming := await self._endpoint.accept_next()) is not None:
+                self._spawn(self._handle_incoming(incoming))
+        finally:
+            watcher.cancel()
+            for conns in self._conns.values():
+                for conn in list(conns):
+                    conn.close(CLOSE_SHUTDOWN, b"shutdown")
+            for task in list(self._tasks):
+                task.cancel()
+            await asyncio.gather(watcher, *self._tasks, return_exceptions=True)
+
+    async def _handle_incoming(self, incoming: iroh.Incoming) -> None:
+        try:
+            conn = await (await incoming.accept()).connect()
+        except iroh.IrohError as exc:
+            log.info("handshake failed: %s", exc)
+            return
+        peer = str(conn.remote_id())
+        if conn.alpn() != ALPN or self._allowlist.lookup(peer) is None:
+            log.warning("rejected peer %s", peer[:8])
+            conn.close(CLOSE_UNAUTHORIZED, b"unauthorized")
+            return
+        log.info("peer %s connected", peer[:8])
+        self._conns[peer].add(conn)
+        try:
+            while True:
+                try:
+                    bi = await conn.accept_bi()
+                except iroh.IrohError:
+                    break
+                self._spawn(self._handle_stream(peer, bi))
+        finally:
+            self._conns[peer].discard(conn)
+            log.info("peer %s disconnected", peer[:8])
+
+    async def _handle_stream(self, peer: str, bi: iroh.BiStream) -> None:
+        reader, writer = wrap_bi(bi)
+        # Look the key up again: the allowlist can change while the connection stays open.
+        entry = self._allowlist.lookup(peer)
+        if entry is None:
+            await writer.abort()
+            return
+        await serve_http(reader, writer, entry.identity, self._upstream)
