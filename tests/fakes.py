@@ -24,8 +24,15 @@ async def fake_apiserver_handler(reader: asyncio.StreamReader, writer: asyncio.S
         while (head := await read_head(reader)) is not None:
             line, headers = head
             _, path, _ = line.split(" ", 2)
-            length = int(headers.get("content-length", ["0"])[0])
-            body = await reader.readexactly(length) if length else b""
+            if "chunked" in headers.get("transfer-encoding", [""])[0]:
+                body = b""
+                while (size := int((await reader.readline()).strip() or b"0", 16)) > 0:
+                    body += await reader.readexactly(size)
+                    await reader.readexactly(2)
+                await reader.readline()
+            else:
+                length = int(headers.get("content-length", ["0"])[0])
+                body = await reader.readexactly(length) if length else b""
             if path == "/echo":
                 payload = json.dumps({"line": line, "headers": headers, "body": body.decode()})
                 data = payload.encode()

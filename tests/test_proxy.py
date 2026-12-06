@@ -173,3 +173,37 @@ def test_upstream_down_gives_502() -> None:
         proxy.close()
 
     run(scenario())
+
+
+def test_large_request_body() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        payload = b"x" * (3 * 1024 * 1024)
+        request = (
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+            + payload
+        )
+        response = await http_request(port, request, wait=20)
+        assert json.loads(body_of(response))["body"] == payload.decode()
+        proxy.close()
+        api.close()
+
+    run(scenario())
+
+
+def test_chunked_request_body() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        response = await http_request(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        assert json.loads(body_of(response))["body"] == "hello world"
+        proxy.close()
+        api.close()
+
+    run(scenario())
