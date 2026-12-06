@@ -1,0 +1,6 @@
+apiVersion: v2
+name: irohn-gate
+description: Identity-by-public-key access gateway for a private Kubernetes API server
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

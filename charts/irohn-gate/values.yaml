@@ -1,0 +1,43 @@
+image:
+  repository: irohn-gate
+  tag: ""            # defaults to the chart appVersion
+  pullPolicy: IfNotPresent
+
+# Secret that holds the gateway secret key (64 hex characters). Create it first:
+#   uv run irohn-gate keygen --out gateway.key
+#   kubectl -n <ns> create secret generic irohn-gate-key --from-file=secret.key=gateway.key
+keySecret:
+  name: irohn-gate-key
+  key: secret.key
+
+# Keep this at 1. Replicas share one key, so they would share one EndpointId and fight over
+# the relay connection.
+replicaCount: 1
+
+# Which iroh public key may act as which Kubernetes user and groups.
+# The ConfigMap and the impersonation RBAC are both generated from this list,
+# so they cannot drift apart. Add a client by adding an entry in a pull request.
+clients: []
+# - id: <64 hex characters, from `irohn-gate keygen` or `irohn-gate id`>
+#   name: alice laptop
+#   user: alice@example.com
+#   groups: [platform-readonly]
+
+# Refuse system:masters unless this is true. Do not enable it casually.
+allowSystemMasters: false
+
+relay:
+  enabled: true      # false needs direct UDP reachability between client and gateway
+
+extraArgs: []
+
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {memory: 256Mi}
+
+networkPolicy:
+  enabled: false
+  # Destination CIDRs of the Kubernetes API server (the node or control-plane IPs, after DNAT).
+  apiServerCIDRs: []
+  # kube-dns location.
+  dnsNamespaceSelector: {kubernetes.io/metadata.name: kube-system}

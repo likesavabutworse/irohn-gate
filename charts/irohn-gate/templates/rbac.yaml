@@ -1,0 +1,40 @@
+{{- /* resourceNames limits impersonation to exactly the identities in the allowlist.
+       An empty resourceNames list would mean "every user", so no rule is rendered without clients. */ -}}
+{{- $users := list }}
+{{- $groups := list }}
+{{- range .Values.clients }}
+{{- $users = append $users .user }}
+{{- range .groups }}{{- $groups = append $groups . }}{{- end }}
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "irohn-gate.name" . }}-impersonator
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+rules:
+{{- if $users }}
+  - apiGroups: [""]
+    resources: ["users"]
+    verbs: ["impersonate"]
+    resourceNames: {{ $users | uniq | sortAlpha | toJson }}
+{{- end }}
+{{- if $groups }}
+  - apiGroups: [""]
+    resources: ["groups"]
+    verbs: ["impersonate"]
+    resourceNames: {{ $groups | uniq | sortAlpha | toJson }}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "irohn-gate.name" . }}-impersonator
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "irohn-gate.name" . }}-impersonator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "irohn-gate.name" . }}
+    namespace: {{ .Release.Namespace }}

@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "irohn-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # Recreate, not RollingUpdate: two pods with the same key must never run together.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "irohn-gate.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "irohn-gate.selector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "irohn-gate.name" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: gateway
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - gateway
+            - --key-file=/etc/irohn-gate/key/{{ .Values.keySecret.key }}
+            - --allowlist=/etc/irohn-gate/allowlist/allowlist.toml
+            {{- if not .Values.relay.enabled }}
+            - --no-relay
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: key, mountPath: /etc/irohn-gate/key, readOnly: true}
+            # A directory mount, not subPath, so ConfigMap updates reach the pod.
+            - {name: allowlist, mountPath: /etc/irohn-gate/allowlist, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: key
+          secret:
+            secretName: {{ .Values.keySecret.name }}
+            defaultMode: 0440
+        - name: allowlist
+          configMap:
+            name: {{ include "irohn-gate.name" . }}-allowlist
+        - name: tmp
+          emptyDir: {}

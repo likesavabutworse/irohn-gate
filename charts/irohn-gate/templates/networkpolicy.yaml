@@ -1,0 +1,35 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if not .Values.networkPolicy.apiServerCIDRs }}
+{{- fail "networkPolicy.apiServerCIDRs is required when networkPolicy.enabled is true" }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "irohn-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "irohn-gate.selector" . | nindent 6 }}
+  # No ingress rules: the gateway is outbound-only. Replies to its own connections still pass.
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 14 }}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        {{- range .Values.networkPolicy.apiServerCIDRs }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: 443}
+        - {protocol: TCP, port: 6443}
+    # Relays (HTTPS, QUIC address discovery) and direct UDP to peers. Private ranges stay closed.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+{{- end }}

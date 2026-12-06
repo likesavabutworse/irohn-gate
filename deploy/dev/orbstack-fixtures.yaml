@@ -1,0 +1,59 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: irohn-gate-dev
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  namespace: irohn-gate-dev
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: irohn-gate-dev-impersonator
+rules:
+- apiGroups: [""]
+  resources: ["users"]
+  verbs: ["impersonate"]
+  resourceNames: ["alice@example.com", "bob@example.com"]
+- apiGroups: [""]
+  resources: ["groups"]
+  verbs: ["impersonate"]
+  resourceNames: ["irohn-gate-readonly", "irohn-gate-editor"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: irohn-gate-dev-impersonator
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: irohn-gate-dev-impersonator}
+subjects: [{kind: ServiceAccount, name: gateway, namespace: irohn-gate-dev}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: readonly
+  namespace: irohn-gate-dev
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: view}
+subjects: [{kind: Group, name: irohn-gate-readonly, apiGroup: rbac.authorization.k8s.io}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: editor
+  namespace: irohn-gate-dev
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
+subjects: [{kind: Group, name: irohn-gate-editor, apiGroup: rbac.authorization.k8s.io}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ticker
+  namespace: irohn-gate-dev
+spec:
+  containers:
+  - name: ticker
+    image: busybox:1.37
+    command: ["sh", "-c", "while true; do echo tick $(date +%s); sleep 1; done"]
+    ports: [{containerPort: 8080}]

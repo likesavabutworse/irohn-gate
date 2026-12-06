@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "irohn-gate.name" . }}-allowlist
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+data:
+  allowlist.toml: |
+    {{- if .Values.allowSystemMasters }}
+    allow_system_masters = true
+    {{- end }}
+    {{- range .Values.clients }}
+
+    [[clients]]
+    id = {{ .id | quote }}
+    {{- if .name }}
+    name = {{ .name | quote }}
+    {{- end }}
+    user = {{ .user | quote }}
+    groups = [{{ range $i, $g := .groups }}{{ if $i }}, {{ end }}{{ $g | quote }}{{ end }}]
+    {{- end }}
