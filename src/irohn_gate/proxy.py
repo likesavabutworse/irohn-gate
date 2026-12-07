@@ -3,7 +3,7 @@
 The client side is an iroh stream that carries raw HTTP/1.1. For each request this module:
   1. strips every credential the client sent and every impersonation header,
   2. adds the gateway token and the Impersonate-* headers for the authorized identity,
-  3. sends the request to the fixed upstream on a fresh connection,
+  3. sends the request to the fixed upstream (a pooled keep-alive connection for plain GET/HEAD),
   4. relays the response with no buffering (watch, logs -f),
   5. after "101 Switching Protocols" (exec, attach, port-forward) relays raw bytes both ways.
 
@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import h11
 
 from . import metrics
+from .pool import UpstreamPool
 from .streams import Reader, TransportError, Writer, bridge
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class Upstream:
     connect: Connector
     host_header: bytes
     token: Callable[[], str]
+    pool: UpstreamPool | None = None
 
 
 def rewrite_request_headers(
@@ -264,6 +266,13 @@ async def _serve_one(
     headers = rewrite_request_headers(
         list(event.headers), identity, upstream_cfg.host_header, upstream_cfg.token()
     )
+    path = event.target.split(b"?", 1)[0].decode("latin-1")
+    exch = Exchange(label, event.method.decode("latin-1"), path)
+    if upstream_cfg.pool is not None and _poolable(event, names):
+        try:
+            return await _serve_pooled(client, cr, cw, event, headers, upstream_cfg, exch)
+        finally:
+            _record(exch, access_log)
     try:
         ur, uw = await upstream_cfg.connect()
     except (TransportError, OSError, TimeoutError) as exc:
@@ -273,10 +282,8 @@ async def _serve_one(
         await _reject(client, cw, 502, "gateway could not reach the Kubernetes API server")
         return False
 
+    metrics.UPSTREAM_CONNECTIONS.labels("new").inc()
     upstream = h11.Connection(h11.CLIENT, max_incomplete_event_size=MAX_HEAD_BYTES)
-    # The query string is dropped: it can carry selectors and is not needed to read the log.
-    path = event.target.split(b"?", 1)[0].decode("latin-1")
-    exch = Exchange(label, event.method.decode("latin-1"), path)
     try:
         await _send(
             upstream, uw, h11.Request(method=event.method, target=event.target, headers=headers)
@@ -288,6 +295,81 @@ async def _serve_one(
     finally:
         await uw.abort()
         _record(exch, access_log)
+
+
+def _poolable(request: h11.Request, names: set[bytes]) -> bool:
+    """Plain GET or HEAD: no body and no upgrade. Safe to retry on a stale connection."""
+    if request.method not in (b"GET", b"HEAD"):
+        return False
+    return not names & {b"content-length", b"transfer-encoding", b"upgrade", b"expect"}
+
+
+async def _serve_pooled(
+    client: h11.Connection,
+    cr: Reader,
+    cw: Writer,
+    request: h11.Request,
+    headers: HeaderList,
+    cfg: Upstream,
+    exch: Exchange,
+) -> bool:
+    """Proxy one bodyless request over a pooled connection. Return True to keep the client open."""
+    pool = cfg.pool
+    if pool is None:
+        raise TransportError("no pool")
+    try:
+        end = await _next_event(client, cr)
+    except h11.RemoteProtocolError:
+        return False
+    if not isinstance(end, h11.EndOfMessage):
+        return False
+
+    for attempt in (0, 1):
+        entry = pool.take() if attempt == 0 else None
+        reused = entry is not None
+        try:
+            if entry is not None:
+                ur, uw, upstream = entry.reader, entry.writer, entry.conn
+            else:
+                ur, uw = await cfg.connect()
+                upstream = h11.Connection(h11.CLIENT, max_incomplete_event_size=MAX_HEAD_BYTES)
+        except (TransportError, OSError, TimeoutError) as exc:
+            log.warning("upstream connect failed: %s", exc)
+            metrics.UPSTREAM_ERRORS.inc()
+            metrics.REJECTED.labels("upstream_unreachable").inc()
+            await _reject(client, cw, 502, "gateway could not reach the Kubernetes API server")
+            return False
+        metrics.UPSTREAM_CONNECTIONS.labels("reused" if reused else "new").inc()
+        try:
+            await _send(
+                upstream,
+                uw,
+                h11.Request(method=request.method, target=request.target, headers=headers),
+            )
+            await _send(upstream, uw, h11.EndOfMessage())
+            switched = await _pump_response(upstream, ur, client, cw, exch)
+        except (TransportError, h11.ProtocolError) as exc:
+            await uw.abort()
+            if reused and exch.status == 0 and exch.down == 0:
+                # The server closed the idle connection. Nothing reached the client yet.
+                metrics.UPSTREAM_RETRIES.inc()
+                continue
+            log.info("upstream exchange failed: %s", exc)
+            return False
+        if switched:
+            await uw.abort()
+            return False
+        if (
+            upstream.our_state is h11.DONE
+            and upstream.their_state is h11.DONE
+            and not upstream.trailing_data[0]
+        ):
+            upstream.start_next_cycle()
+            pool.put(ur, uw, upstream)
+        else:
+            await uw.abort()
+        return client.our_state is h11.DONE and client.their_state is h11.DONE
+    return False
 
 
 def _record(exch: Exchange, access_log: bool) -> None:

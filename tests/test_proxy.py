@@ -5,11 +5,12 @@ import json
 import time
 from pathlib import Path
 
+from irohn_gate import metrics
 from irohn_gate.proxy import Identity, serve_http
 from irohn_gate.streams import AsyncioReader, AsyncioWriter
 from irohn_gate.upstream import make_upstream
 
-from .fakes import body_of, http_request, port_of, run, start_fake_apiserver
+from .fakes import ACCEPTED, body_of, http_request, port_of, run, start_fake_apiserver
 
 IDENTITY = Identity("alice@example.com", ("readonly", "dev"))
 
@@ -203,6 +204,81 @@ def test_chunked_request_body() -> None:
             b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
         )
         assert json.loads(body_of(response))["body"] == "hello world"
+        proxy.close()
+        api.close()
+
+    run(scenario())
+
+
+GET_ECHO = b"GET /echo HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+def test_gets_reuse_one_upstream_connection() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        accepted = ACCEPTED[0]
+        reused = metrics.sample("irohn_gate_upstream_connections_total", reuse="reused")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        for _ in range(5):
+            writer.write(GET_ECHO)
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            assert head.startswith(b"HTTP/1.1 200")
+            length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+            await reader.readexactly(length)
+        writer.close()
+        assert ACCEPTED[0] - accepted == 1
+        assert metrics.sample("irohn_gate_upstream_connections_total", reuse="reused") == (
+            reused + 4
+        )
+        proxy.close()
+        api.close()
+
+    run(scenario())
+
+
+def test_stale_pooled_connection_is_retried() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        retries = metrics.sample("irohn_gate_upstream_retries_total")
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        for _ in range(3):
+            # The fake server drops every second request on a connection without answering.
+            writer.write(b"GET /dropsecond HTTP/1.1\r\nHost: x\r\n\r\n")
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+            assert head.startswith(b"HTTP/1.1 403")  # the fake answers unknown paths with 403
+        writer.close()
+        assert metrics.sample("irohn_gate_upstream_retries_total") >= retries + 1
+        proxy.close()
+        api.close()
+
+    run(scenario())
+
+
+def test_writes_do_not_use_the_pool() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        accepted = ACCEPTED[0]
+        post = b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+        for _ in range(2):
+            assert (await http_request(port, post)).startswith(b"HTTP/1.1 200")
+        assert ACCEPTED[0] - accepted == 2
+        proxy.close()
+        api.close()
+
+    run(scenario())
+
+
+def test_parallel_gets_all_succeed_and_idle_pool_is_bounded() -> None:
+    async def scenario() -> None:
+        api, api_port = await start_fake_apiserver()
+        proxy, port = await start_proxy(api_port)
+        request = GET_ECHO.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
+        results = await asyncio.gather(*(http_request(port, request) for _ in range(40)))
+        assert all(r.startswith(b"HTTP/1.1 200") for r in results)
+        assert metrics.sample("irohn_gate_upstream_idle_connections") <= 64
         proxy.close()
         api.close()
 

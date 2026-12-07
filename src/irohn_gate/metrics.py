@@ -36,6 +36,13 @@ UPGRADES_ACTIVE = Gauge("irohn_gate_upgrades_active", "Open upgraded sessions")
 REJECTED = Counter(
     "irohn_gate_rejected_requests", "Requests the gateway refused itself", ["reason"]
 )
+UPSTREAM_CONNECTIONS = Counter(
+    "irohn_gate_upstream_connections", "API server connections used, new or reused", ["reuse"]
+)
+UPSTREAM_RETRIES = Counter(
+    "irohn_gate_upstream_retries", "Requests retried because a pooled connection was stale"
+)
+UPSTREAM_IDLE = Gauge("irohn_gate_upstream_idle_connections", "Idle pooled API server connections")
 UPSTREAM_ERRORS = Counter("irohn_gate_upstream_errors", "Failed connections to the API server")
 REVOCATIONS = Counter("irohn_gate_revocations", "Connections closed because the allowlist changed")
 ALLOWLIST_CLIENTS = Gauge("irohn_gate_allowlist_clients", "Clients in the allowlist")

@@ -20,11 +20,20 @@ async def read_head(reader: asyncio.StreamReader) -> tuple[str, dict[str, list[s
     return lines[0], headers
 
 
+# Upstream connections accepted by the fake API server, to check connection reuse.
+ACCEPTED = [0]
+
+
 async def fake_apiserver_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+    ACCEPTED[0] += 1
+    served = 0
     try:
         while (head := await read_head(reader)) is not None:
+            served += 1
             line, headers = head
             _, path, _ = line.split(" ", 2)
+            if path == "/dropsecond" and served > 1:
+                return  # closes without answering, as a server that timed out an idle connection
             if "chunked" in headers.get("transfer-encoding", [""])[0]:
                 body = b""
                 while (size := int((await reader.readline()).strip() or b"0", 16)) > 0:

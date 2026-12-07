@@ -18,9 +18,15 @@ class Reader(Protocol):
         """Return up to n bytes. Return b"" at end of stream."""
         ...
 
+    def at_eof(self) -> bool:
+        """True if the peer closed and nothing is left to read."""
+        ...
+
 
 class Writer(Protocol):
     async def write(self, data: bytes) -> None: ...
+
+    def is_closing(self) -> bool: ...
 
     async def finish(self) -> None:
         """Half-close: tell the peer that no more bytes follow. Best effort."""
@@ -45,6 +51,9 @@ class IrohReader:
         except iroh.IrohError as exc:
             raise TransportError(f"iroh read failed: {exc}") from exc
 
+    def at_eof(self) -> bool:
+        return False
+
     async def stop(self) -> None:
         with contextlib.suppress(iroh.IrohError):
             await self._stream.stop(0)
@@ -60,6 +69,9 @@ class IrohWriter:
             await self._stream.write_all(data)
         except iroh.IrohError as exc:
             raise TransportError(f"iroh write failed: {exc}") from exc
+
+    def is_closing(self) -> bool:
+        return False
 
     async def finish(self) -> None:
         with contextlib.suppress(iroh.IrohError):
@@ -90,6 +102,9 @@ class AsyncioReader:
         except OSError as exc:  # ConnectionError and ssl.SSLError are OSError subclasses
             raise TransportError(f"socket read failed: {exc}") from exc
 
+    def at_eof(self) -> bool:
+        return self._reader.at_eof()
+
 
 class AsyncioWriter:
     def __init__(self, writer: asyncio.StreamWriter) -> None:
@@ -101,6 +116,9 @@ class AsyncioWriter:
             await self._writer.drain()
         except OSError as exc:
             raise TransportError(f"socket write failed: {exc}") from exc
+
+    def is_closing(self) -> bool:
+        return self._writer.is_closing()
 
     async def finish(self) -> None:
         # TLS transports cannot half-close. Closing is the only way to signal EOF there.

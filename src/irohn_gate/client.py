@@ -176,6 +176,9 @@ class _CountingWriter:
         self._inner = inner
         self.count = 0
 
+    def is_closing(self) -> bool:
+        return self._inner.is_closing()
+
     async def write(self, data: bytes) -> None:
         self.count += len(data)
         await self._inner.write(data)
