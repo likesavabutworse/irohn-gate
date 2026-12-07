@@ -100,6 +100,7 @@ class LeaderElector:
         )
         expired = now - self._observed_at > their_duration
         if holder not in ("", cfg.identity) and not expired:
+            log.info("standby: lease held by %s", holder)
             return False
 
         lease.spec = self._spec(spec, holder=cfg.identity)
@@ -159,7 +160,6 @@ class LeaderElector:
         try:
             while True:
                 if not await self._attempt():
-                    log.info("standby: lease held by another pod")
                     await asyncio.sleep(self._cfg.retry_period)
                     continue
                 log.info("became leader as %s", self._cfg.identity)

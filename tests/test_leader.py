@@ -1,6 +1,7 @@
 """Leader election against a fake Lease API, with short timings."""
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -104,6 +105,40 @@ def test_only_one_of_three_pods_is_active() -> None:
         server.close()
 
     run(scenario())
+
+
+def test_failed_lease_call_is_not_reported_as_standby(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        server, port, _ = await start_fake_lease_api()
+        pod = Pod("a", port, [])
+        pod.kube.down = True
+        pod.start()
+        await asyncio.sleep(0.5)
+        await pod.stop()
+        server.close()
+
+    with caplog.at_level(logging.INFO, logger="irohn_gate.leader"):
+        run(scenario())
+    assert "lease call failed: partitioned" in caplog.text
+    assert "standby" not in caplog.text
+
+
+def test_standby_names_the_holder(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        server, port, _ = await start_fake_lease_api()
+        log: list[tuple[float, str, str]] = []
+        a, b = Pod("a", port, log), Pod("b", port, log)
+        a.start()
+        await until(lambda: a.active)
+        b.start()
+        await asyncio.sleep(0.5)
+        await b.stop()
+        await a.stop()
+        server.close()
+
+    with caplog.at_level(logging.INFO, logger="irohn_gate.leader"):
+        run(scenario())
+    assert "standby: lease held by a" in caplog.text
 
 
 def test_release_hands_over_fast() -> None:
