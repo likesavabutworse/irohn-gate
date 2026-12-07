@@ -1,0 +1,13 @@
+# Turns on the optional templates, so CI renders them.
+clients:
+  - id: 0000000000000000000000000000000000000000000000000000000000000000
+    name: ci
+    user: ci@example.com
+    groups: [ci-readonly]
+accessLog: true
+metrics:
+  podMonitor:
+    enabled: true
+networkPolicy:
+  enabled: true
+  apiServerCIDRs: [10.0.0.1/32]
