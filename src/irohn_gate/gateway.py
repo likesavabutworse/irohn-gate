@@ -14,6 +14,7 @@ from .allowlist import AllowlistStore, ClientEntry
 from .oidc import (
     OidcError,
     ProviderError,
+    Session,
     TokenVerifier,
     check_certificate,
     issue_certificate,
@@ -91,25 +92,41 @@ class Gateway:
     def recheck(self) -> None:
         """Close certificate sessions that the new settings no longer allow as they were."""
         for peer in list(self._peers):
-            if peer.certificate is None or self._allowlist.lookup(peer.id) is not None:
+            if peer.certificate is None or peer.authorized is None:
                 continue
-            if self._entry(peer) != peer.authorized:
+            if self._allowlist.lookup(peer.id) is not None:
+                continue
+            session = self._session(peer)
+            if session is None or session.identity != peer.authorized.identity:
                 log.warning("closing the login of %s: settings changed", peer.id[:8])
                 metrics.REVOCATIONS.inc()
                 peer.conn.close(CLOSE_DENIED, b"denied")
+            else:
+                self._expire_at(peer, session.expires)  # the lifetime may have changed
 
     def _entry(self, peer: Peer) -> ClientEntry | None:
         """Who this connection is right now. A static entry wins over a certificate."""
         if static := self._allowlist.lookup(peer.id):
             return static
+        session = self._session(peer)
+        return None if session is None else ClientEntry(peer.id, session.identity, "oidc")
+
+    def _session(self, peer: Peer) -> Session | None:
         config = self._allowlist.oidc
         if peer.certificate is None or config is None or self._signing_key is None:
             return None
         try:
-            session = check_certificate(self._signing_key, peer.certificate, peer.id, config)
+            return check_certificate(self._signing_key, peer.certificate, peer.id, config)
         except OidcError:
             return None
-        return ClientEntry(peer.id, session.identity, "oidc")
+
+    def _expire_at(self, peer: Peer, expires: int) -> None:
+        """An open watch or exec must not outlive the login."""
+        if peer.expiry is not None:
+            peer.expiry.cancel()
+        peer.expiry = asyncio.get_running_loop().call_later(
+            max(0.0, expires - time.time()), peer.conn.close, CLOSE_EXPIRED, b"expired"
+        )
 
     def _spawn(self, coro: Coroutine[None, None, None]) -> None:
         task = asyncio.create_task(coro)
@@ -304,10 +321,5 @@ class Gateway:
             return {"error": str(exc)}
         peer.certificate = certificate
         self._admit(peer, ClientEntry(peer.id, session.identity, "oidc"))
-        if peer.expiry is not None:
-            peer.expiry.cancel()
-        # An open watch or exec must not outlive the login.
-        peer.expiry = asyncio.get_running_loop().call_later(
-            max(0.0, session.expires - time.time()), peer.conn.close, CLOSE_EXPIRED, b"expired"
-        )
+        self._expire_at(peer, session.expires)
         return {"ok": True}

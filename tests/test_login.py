@@ -247,3 +247,21 @@ def test_certificate_survives_a_new_gateway_with_the_same_key(tmp_path: Path) ->
         # As after a failover: another gateway instance that shares only the secret.
         async with environment(tmp_path, secret=client) as other:
             assert (await headers_seen(other))["impersonate-user"] == ["oidc:ann@example.com"]
+
+
+def test_a_shorter_lifetime_applies_to_an_open_watch(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        async with environment(tmp_path) as env:
+            # Signed in 58 s ago: fine for the 1 h lifetime, 2 s left under a 60 s one.
+            login = Login("user-1", "ann@example.com", ("dev",))
+            env.certificate.write_text(
+                issue_certificate(
+                    signing_key(SECRET), env.client_id, login, config(), now=time.time() - 58
+                )
+            )
+            watch = await open_watch(env)
+            env.rewrite(settings(ttl=60))
+            await watch.stays_open(0.3)
+            await watch.ends(8)
+
+    run(scenario())
