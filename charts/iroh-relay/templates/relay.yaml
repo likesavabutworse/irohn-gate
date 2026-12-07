@@ -1,0 +1,88 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  labels: {{- include "iroh-relay.selector" . | nindent 4 }}
+data:
+  relay.toml: |
+    {{- include "iroh-relay.config" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "iroh-relay.selector" . | nindent 4 }}
+spec:
+  # One replica: two peers must meet on the same relay process.
+  replicas: 1
+  selector:
+    matchLabels: {{- include "iroh-relay.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "iroh-relay.selector" . | nindent 8 }}
+      annotations:
+        # The relay reads its access list only at start.
+        checksum/config: {{ include "iroh-relay.config" . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: [--config-path=/etc/iroh-relay/config/relay.toml]
+          ports:
+            {{- if .Values.tls.secretName }}
+            - {name: http, containerPort: 8080}
+            - {name: https, containerPort: 8443}
+            - {name: quic, containerPort: 7842, protocol: UDP}
+            {{- else }}
+            - {name: http, containerPort: 3340}
+            {{- end }}
+          readinessProbe:
+            tcpSocket: {port: {{ ternary "https" "http" (not (empty .Values.tls.secretName)) }}}
+          livenessProbe:
+            tcpSocket: {port: {{ ternary "https" "http" (not (empty .Values.tls.secretName)) }}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/iroh-relay/config, readOnly: true}
+            {{- if .Values.tls.secretName }}
+            - {name: tls, mountPath: /etc/iroh-relay/tls, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-config
+        {{- if .Values.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}
+  labels: {{- include "iroh-relay.selector" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: {{- include "iroh-relay.selector" . | nindent 4 }}
+  ports:
+    {{- if .Values.tls.secretName }}
+    - {name: https, port: 443, targetPort: https}
+    - {name: quic, port: 7842, targetPort: quic, protocol: UDP}
+    {{- else }}
+    - {name: http, port: 3340, targetPort: http}
+    {{- end }}

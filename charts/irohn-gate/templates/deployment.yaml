@@ -58,6 +58,8 @@ spec:
             {{- end }}
             {{- if not .Values.relay.enabled }}
             - --no-relay
+            {{- else if .Values.relay.url }}
+            - --relay-url={{ .Values.relay.url }}
             {{- end }}
             {{- if .Values.metrics.enabled }}
             - --metrics-addr=0.0.0.0:{{ .Values.metrics.port }}

@@ -51,7 +51,11 @@ def _parser() -> argparse.ArgumentParser:
     gateway.add_argument("--no-tls", action="store_true", help="plain HTTP upstream, for tests")
     gateway.add_argument("--ca-file", type=Path, default=SA_DIR / "ca.crt")
     gateway.add_argument("--token-file", type=Path, default=SA_DIR / "token")
-    gateway.add_argument("--no-relay", action="store_true")
+    gateway_relay = gateway.add_mutually_exclusive_group()
+    gateway_relay.add_argument("--no-relay", action="store_true")
+    gateway_relay.add_argument(
+        "--relay-url", help="use only this relay, and no n0 service; clients need the same"
+    )
     gateway.add_argument("--bind-addr", help="UDP address to bind, for example 0.0.0.0:0")
     gateway.add_argument(
         "--leader-elect",
@@ -75,9 +79,12 @@ def _parser() -> argparse.ArgumentParser:
     connect.add_argument("--gateway", required=True, help="gateway EndpointId (64 hex characters)")
     connect.add_argument("--key-file", type=Path, required=True)
     connect.add_argument("--listen", default=DEFAULT_LISTEN)
-    connect.add_argument("--relay-url", help="gateway home relay URL, if discovery is not enough")
     connect.add_argument("--direct-addr", action="append", default=[], metavar="IP:PORT")
-    connect.add_argument("--no-relay", action="store_true")
+    connect_relay = connect.add_mutually_exclusive_group()
+    connect_relay.add_argument("--no-relay", action="store_true")
+    connect_relay.add_argument(
+        "--relay-url", help="the gateway's own relay; use only that, and no n0 service"
+    )
 
     kube = sub.add_parser("kubeconfig", help="print a kubeconfig for the local listener")
     kube.add_argument("--listen", default=DEFAULT_LISTEN)
@@ -157,7 +164,11 @@ async def _run_gateway(args: argparse.Namespace) -> None:
 
     async def serve() -> None:
         endpoint = await bind_endpoint(
-            secret, [ALPN], relay=not args.no_relay, bind_addr=args.bind_addr
+            secret,
+            [ALPN],
+            relay=not args.no_relay,
+            bind_addr=args.bind_addr,
+            relay_url=args.relay_url,
         )
         gateway = Gateway(
             endpoint,
@@ -203,7 +214,7 @@ async def _run_gateway(args: argparse.Namespace) -> None:
 async def _run_connect(args: argparse.Namespace) -> None:
     secret = load_secret_bytes(args.key_file)
     host, _, port = args.listen.rpartition(":")
-    endpoint = await bind_endpoint(secret, [], relay=not args.no_relay)
+    endpoint = await bind_endpoint(secret, [], relay=not args.no_relay, relay_url=args.relay_url)
     gateway_addr = iroh.EndpointAddr(
         iroh.EndpointId.from_string(args.gateway), args.relay_url, list(args.direct_addr)
     )

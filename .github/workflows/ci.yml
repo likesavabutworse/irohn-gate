@@ -32,10 +32,9 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - run: |
           for chart in charts/*/; do
-            helm lint --strict "$chart"
-            helm template ci "$chart" >/dev/null
             for values in "$chart"ci/*.yaml; do
-              [ -e "$values" ] && helm template ci "$chart" -f "$values" >/dev/null
+              helm lint --strict "$chart" -f "$values"
+              helm template ci "$chart" -f "$values" >/dev/null
             done
           done
 

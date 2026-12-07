@@ -1,0 +1,7 @@
+apiVersion: v2
+name: iroh-relay
+description: Self-hosted iroh relay, restricted to the keys of one irohn-gate
+type: application
+version: 0.1.0
+# The iroh version inside the Python bindings that irohn-gate uses. Upgrade them together.
+appVersion: "1.4.1"

@@ -1,0 +1,27 @@
+# Run this where clients AND the gateway can reach it: a public cluster or host, not the
+# private cluster. The relay only moves encrypted packets, it cannot read them.
+
+image:
+  repository: n0computer/iroh-relay
+  tag: ""            # defaults to v<appVersion>
+  pullPolicy: IfNotPresent
+
+# Who may use the relay. `clients` has the same shape as in the irohn-gate chart, so you can
+# pass the same values file to both. Only `id` is read here.
+gatewayId: ""
+clients: []
+# Set true to run an open relay that anyone can send traffic through. Not recommended.
+openToEveryone: false
+
+tls:
+  # A kubernetes.io/tls Secret with a publicly trusted certificate (for example from
+  # cert-manager). Empty: plain HTTP, only behind a TLS-terminating ingress or for tests.
+  secretName: ""
+
+service:
+  type: LoadBalancer
+  annotations: {}
+
+resources:
+  requests: {cpu: 100m, memory: 64Mi}
+  limits: {memory: 256Mi}

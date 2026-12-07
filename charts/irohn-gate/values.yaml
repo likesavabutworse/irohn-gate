@@ -53,6 +53,7 @@ accessLog: false     # one log line per request: client name, method, path (no q
 
 relay:
   enabled: true      # false needs direct UDP reachability between client and gateway
+  url: ""            # your own relay (see charts/iroh-relay). Clients need --relay-url too
 
 extraArgs: []
 
