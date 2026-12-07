@@ -12,3 +12,7 @@ CLOSE_MESSAGES = {
     CLOSE_REVOKED: "this key was removed from the gateway allowlist",
     CLOSE_SHUTDOWN: "the gateway is shutting down",
 }
+
+# First byte on every stream. The gateway answers a ping with the same byte and nothing else.
+STREAM_HTTP = b"H"
+STREAM_PING = b"P"

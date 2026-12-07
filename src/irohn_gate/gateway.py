@@ -3,20 +3,37 @@
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 
 import iroh
 
 from .allowlist import AllowlistStore
-from .proto import ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED
+from .proto import (
+    ALPN,
+    CLOSE_REVOKED,
+    CLOSE_SHUTDOWN,
+    CLOSE_UNAUTHORIZED,
+    STREAM_HTTP,
+    STREAM_PING,
+)
 from .proxy import Upstream, serve_http
-from .streams import wrap_bi
+from .streams import TransportError, wrap_bi
 
 log = logging.getLogger(__name__)
 
+STREAM_KIND_TIMEOUT = 10.0
+
 
 class Gateway:
-    def __init__(self, endpoint: iroh.Endpoint, allowlist: AllowlistStore, upstream: Upstream):
+    def __init__(
+        self,
+        endpoint: iroh.Endpoint,
+        allowlist: AllowlistStore,
+        upstream: Upstream,
+        fence: Callable[[], bool] = lambda: True,
+    ):
+        # fence() is False when this process may no longer be the leader. Then it serves nothing.
+        self._fence = fence
         self._endpoint = endpoint
         self._allowlist = allowlist
         self._upstream = upstream
@@ -77,6 +94,21 @@ class Gateway:
 
     async def _handle_stream(self, peer: str, bi: iroh.BiStream) -> None:
         reader, writer = wrap_bi(bi)
+        if not self._fence():
+            await writer.abort()
+            return
+        try:
+            kind = await asyncio.wait_for(reader.read(1), STREAM_KIND_TIMEOUT)
+        except TransportError, TimeoutError:
+            await writer.abort()
+            return
+        if kind == STREAM_PING:
+            await writer.write(STREAM_PING)
+            await writer.finish()
+            return
+        if kind != STREAM_HTTP:
+            await writer.abort()
+            return
         # Look the key up again: the allowlist can change while the connection stays open.
         entry = self._allowlist.lookup(peer)
         if entry is None:

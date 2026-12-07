@@ -1,0 +1,12 @@
+{{- if and .Values.podDisruptionBudget.enabled (gt (int .Values.replicaCount) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "irohn-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {{- include "irohn-gate.selector" . | nindent 6 }}
+{{- end }}

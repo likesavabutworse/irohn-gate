@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 
 async def read_head(reader: asyncio.StreamReader) -> tuple[str, dict[str, list[str]]] | None:
@@ -118,3 +119,56 @@ def run[T](coro: Awaitable[T], timeout: float = 30.0) -> T:
 
 def body_of(response: bytes) -> bytes:
     return response.split(b"\r\n\r\n", 1)[1]
+
+
+async def start_fake_lease_api() -> tuple[asyncio.Server, int, dict[str, dict[str, Any]]]:
+    """A fake coordination.k8s.io Lease API with resourceVersion conflict checks."""
+    store: dict[str, dict[str, Any]] = {}
+    counter = [0]
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await read_head(reader)
+            if head is None:
+                return
+            line, headers = head
+            method, path, _ = line.split(" ", 2)
+            length = int(headers.get("content-length", ["0"])[0])
+            raw = await reader.readexactly(length) if length else b""
+            body = json.loads(raw) if raw else {}
+            status, payload = 404, {"kind": "Status", "code": 404}
+            name = path.rsplit("/", 1)[-1]
+            if method == "GET" and name in store:
+                status, payload = 200, store[name]
+            elif method == "POST" and path.endswith("/leases"):
+                name = body["metadata"]["name"]
+                if name in store:
+                    status, payload = 409, {"kind": "Status", "code": 409}
+                else:
+                    counter[0] += 1
+                    body["metadata"]["resourceVersion"] = str(counter[0])
+                    store[name] = body
+                    status, payload = 201, body
+            elif method == "PUT" and name in store:
+                if (
+                    body["metadata"].get("resourceVersion")
+                    != store[name]["metadata"]["resourceVersion"]
+                ):
+                    status, payload = 409, {"kind": "Status", "code": 409}
+                else:
+                    counter[0] += 1
+                    body["metadata"]["resourceVersion"] = str(counter[0])
+                    store[name] = body
+                    status, payload = 200, body
+            data = json.dumps(payload).encode()
+            writer.write(
+                f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
+                + data
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, port_of(server), store

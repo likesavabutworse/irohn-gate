@@ -6,7 +6,7 @@ import logging
 
 import iroh
 
-from .proto import ALPN, CLOSE_MESSAGES
+from .proto import ALPN, CLOSE_MESSAGES, STREAM_HTTP, STREAM_PING
 from .streams import (
     AsyncioReader,
     AsyncioWriter,
@@ -19,7 +19,7 @@ from .streams import (
 
 log = logging.getLogger(__name__)
 
-DIAL_TIMEOUT = 20.0
+DIAL_TIMEOUT = 8.0
 
 
 class TunnelError(Exception):
@@ -29,11 +29,61 @@ class TunnelError(Exception):
 class Tunnel:
     """One shared iroh connection to the gateway. It redials when the connection is gone."""
 
-    def __init__(self, endpoint: iroh.Endpoint, gateway: iroh.EndpointAddr) -> None:
+    def __init__(
+        self,
+        endpoint: iroh.Endpoint,
+        gateway: iroh.EndpointAddr,
+        *,
+        heartbeat_interval: float = 3.0,
+        heartbeat_timeout: float = 3.0,
+        heartbeat_misses: int = 2,
+    ) -> None:
         self._endpoint = endpoint
         self._gateway = gateway
         self._conn: iroh.Connection | None = None
         self._lock = asyncio.Lock()
+        self._hb = (heartbeat_interval, heartbeat_timeout, heartbeat_misses)
+        self._hb_task: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """Start the heartbeat. QUIC alone takes about 30 s to notice a frozen gateway."""
+        if self._hb_task is None:
+            self._hb_task = asyncio.create_task(self._heartbeat())
+
+    async def stop(self) -> None:
+        if self._hb_task is not None:
+            self._hb_task.cancel()
+            await asyncio.gather(self._hb_task, return_exceptions=True)
+            self._hb_task = None
+
+    async def _ping(self) -> bool:
+        try:
+            conn = self._conn
+            if conn is None:
+                return True
+            reader, writer = wrap_bi(await conn.open_bi())
+            await writer.write(STREAM_PING)
+            await writer.finish()
+            return await reader.read(1) == STREAM_PING
+        except TransportError, iroh.IrohError:
+            return False
+
+    async def _heartbeat(self) -> None:
+        interval, timeout, max_misses = self._hb
+        misses = 0
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                alive = await asyncio.wait_for(self._ping(), timeout)
+            except TimeoutError:
+                alive = False
+            misses = 0 if alive else misses + 1
+            if misses >= max_misses:
+                log.warning("gateway is not answering, dropping the connection")
+                if self._conn is not None:
+                    self._conn.close(0, b"heartbeat")
+                self._conn = None
+                misses = 0
 
     @property
     def connection(self) -> iroh.Connection | None:
@@ -68,14 +118,20 @@ class Tunnel:
         """Open a stream. Redial once if the shared connection turns out to be dead."""
         conn = await self._connection()
         try:
-            return wrap_bi(await conn.open_bi())
-        except iroh.IrohError:
+            return await self._open_http(conn)
+        except iroh.IrohError, TransportError:
             pass
         conn = await self._connection(fresh=True)
         try:
-            return wrap_bi(await conn.open_bi())
-        except iroh.IrohError as exc:
+            return await self._open_http(conn)
+        except (iroh.IrohError, TransportError) as exc:
             raise TunnelError(self.close_reason() or f"cannot open a stream: {exc}") from exc
+
+    @staticmethod
+    async def _open_http(conn: iroh.Connection) -> tuple[IrohReader, IrohWriter]:
+        reader, writer = wrap_bi(await conn.open_bi())
+        await writer.write(STREAM_HTTP)
+        return reader, writer
 
 
 def _error_response(message: str) -> bytes:

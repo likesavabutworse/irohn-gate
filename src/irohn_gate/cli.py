@@ -3,8 +3,10 @@
 import argparse
 import asyncio
 import contextlib
+import gc
 import logging
 import signal
+import socket
 import sys
 from collections.abc import Coroutine
 from pathlib import Path
@@ -16,6 +18,8 @@ from .client import Tunnel, serve_local
 from .endpoint import bind_endpoint
 from .gateway import Gateway
 from .keys import endpoint_id_of, generate_key_file, load_secret_bytes
+from .kube import KubeClient
+from .leader import LeaderElector, LeaseConfig
 from .proto import ALPN
 from .upstream import SA_DIR, make_upstream
 
@@ -43,6 +47,17 @@ def _parser() -> argparse.ArgumentParser:
     gateway.add_argument("--token-file", type=Path, default=SA_DIR / "token")
     gateway.add_argument("--no-relay", action="store_true")
     gateway.add_argument("--bind-addr", help="UDP address to bind, for example 0.0.0.0:0")
+    gateway.add_argument(
+        "--leader-elect",
+        action="store_true",
+        help="run several replicas with one key; only the Lease holder opens the endpoint",
+    )
+    gateway.add_argument("--lease-name", default="irohn-gate")
+    gateway.add_argument("--lease-namespace", help="default: the pod namespace")
+    gateway.add_argument("--identity", help="lease holder name; default: the host name")
+    gateway.add_argument("--lease-duration", type=float, default=15.0)
+    gateway.add_argument("--renew-deadline", type=float, default=10.0)
+    gateway.add_argument("--retry-period", type=float, default=2.0)
 
     connect = sub.add_parser("connect", help="listen on loopback and tunnel to a gateway")
     connect.add_argument("--gateway", required=True, help="gateway EndpointId (64 hex characters)")
@@ -79,9 +94,6 @@ current-context: {name}
 
 async def _run_gateway(args: argparse.Namespace) -> None:
     secret = load_secret_bytes(args.key_file)
-    endpoint = await bind_endpoint(
-        secret, [ALPN], relay=not args.no_relay, bind_addr=args.bind_addr
-    )
     upstream = make_upstream(
         args.upstream_host,
         args.upstream_port,
@@ -89,18 +101,54 @@ async def _run_gateway(args: argparse.Namespace) -> None:
         ca_file=None if args.no_tls else args.ca_file,
         token_file=None if args.no_tls else args.token_file,
     )
-    # The store needs the gateway for revocation, and the gateway needs the store to authorize.
-    holder: list[Gateway] = []
-    store = AllowlistStore(
-        args.allowlist, on_removed=lambda ids: holder[0].revoke(ids) if holder else None
-    )
-    gateway = Gateway(endpoint, store, upstream)
-    holder.append(gateway)
-    print(f"gateway endpoint id: {endpoint.id()}", flush=True)
-    try:
-        await gateway.run()
-    finally:
-        await endpoint.close()
+    # The store revokes through the running gateway, which changes with each leadership term.
+    running: list[Gateway] = []
+
+    def revoke(ids: set[str]) -> None:
+        for gateway in running:
+            gateway.revoke(ids)
+
+    store = AllowlistStore(args.allowlist, on_removed=revoke)
+    print(f"gateway endpoint id: {endpoint_id_of(secret)}", flush=True)
+
+    elector: LeaderElector | None = None
+    if args.leader_elect:
+        namespace = args.lease_namespace or (SA_DIR / "namespace").read_text().strip()
+        elector = LeaderElector(
+            KubeClient(upstream),
+            LeaseConfig(
+                name=args.lease_name,
+                namespace=namespace,
+                identity=args.identity or socket.gethostname(),
+                lease_duration=args.lease_duration,
+                renew_deadline=args.renew_deadline,
+                retry_period=args.retry_period,
+            ),
+        )
+
+    async def serve() -> None:
+        endpoint = await bind_endpoint(
+            secret, [ALPN], relay=not args.no_relay, bind_addr=args.bind_addr
+        )
+        gateway = Gateway(
+            endpoint, store, upstream, fence=elector.holds_lease if elector else lambda: True
+        )
+        running.append(gateway)
+        try:
+            await gateway.run()
+        finally:
+            running.remove(gateway)
+            await endpoint.close()
+            # Endpoint.close() does not release the UDP socket. The socket goes when the Python
+            # object is collected. Without this, a second leadership term cannot reuse a fixed
+            # --bind-addr.
+            del gateway, endpoint
+            gc.collect()
+
+    if elector is None:
+        await serve()
+    else:
+        await elector.run(serve)
 
 
 async def _run_connect(args: argparse.Namespace) -> None:
@@ -110,13 +158,16 @@ async def _run_connect(args: argparse.Namespace) -> None:
     gateway_addr = iroh.EndpointAddr(
         iroh.EndpointId.from_string(args.gateway), args.relay_url, list(args.direct_addr)
     )
-    server = await serve_local(Tunnel(endpoint, gateway_addr), host, int(port))
+    tunnel = Tunnel(endpoint, gateway_addr)
+    tunnel.start()
+    server = await serve_local(tunnel, host, int(port))
     print(f"client endpoint id: {endpoint.id()}", flush=True)
     print(f"listening on http://{args.listen}", flush=True)
     try:
         await server.serve_forever()
     finally:
         server.close()
+        await tunnel.stop()
         await endpoint.close()
 
 

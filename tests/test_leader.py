@@ -1,0 +1,152 @@
+"""Leader election against a fake Lease API, with short timings."""
+
+import asyncio
+import time
+from collections.abc import Callable
+from typing import Any, override
+
+import pytest
+
+from irohn_gate.kube import KubeClient, Response
+from irohn_gate.leader import LeaderElector, LeaseConfig
+from irohn_gate.streams import TransportError
+from irohn_gate.upstream import make_upstream
+
+from .fakes import run, start_fake_lease_api
+
+FAST = {"lease_duration": 1.5, "renew_deadline": 1.0, "retry_period": 0.2}
+
+
+class Partitionable(KubeClient):
+    """A client that can lose its connection to the API server, as a partitioned pod would."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(make_upstream("127.0.0.1", port, tls=False))
+        self.down = False
+
+    @override
+    async def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Response:
+        if self.down:
+            raise TransportError("partitioned")
+        return await super().request(method, path, body)
+
+
+class Pod:
+    """One gateway replica. `work` records when it starts and stops."""
+
+    def __init__(self, name: str, port: int, log: list[tuple[float, str, str]]) -> None:
+        self.name = name
+        self.kube = Partitionable(port)
+        self.elector = LeaderElector(self.kube, LeaseConfig("gate", "ns", name, **FAST))
+        self.log = log
+        self.active = False
+        self.task: asyncio.Task[None] | None = None
+
+    async def work(self) -> None:
+        self.active = True
+        self.log.append((time.monotonic(), self.name, "start"))
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.active = False
+            self.log.append((time.monotonic(), self.name, "stop"))
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(self.elector.run(self.work))
+
+    async def stop(self) -> None:
+        assert self.task is not None
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+async def until(predicate: Callable[[], bool], wait: float = 8.0) -> None:
+    deadline = time.monotonic() + wait
+    while not predicate():  # noqa: ASYNC110 - polling a plain attribute, there is no event to await
+        if time.monotonic() > deadline:
+            raise TimeoutError("condition not reached")
+        await asyncio.sleep(0.05)
+
+
+def test_config_rejects_bad_timings() -> None:
+    with pytest.raises(ValueError):
+        LeaseConfig("l", "ns", "me", lease_duration=5, renew_deadline=5, retry_period=1)
+
+
+def test_only_one_of_three_pods_is_active() -> None:
+    async def scenario() -> None:
+        server, port, store = await start_fake_lease_api()
+        log: list[tuple[float, str, str]] = []
+        pods = [Pod(f"p{i}", port, log) for i in range(3)]
+        for pod in pods:
+            pod.start()
+        await until(lambda: any(p.active for p in pods))
+        await asyncio.sleep(1.5)  # long enough for the standbys to try and fail repeatedly
+        assert sum(p.active for p in pods) == 1
+        leader = next(p for p in pods if p.active)
+        assert store["gate"]["spec"]["holderIdentity"] == leader.name
+        for pod in pods:
+            await pod.stop()
+        server.close()
+
+    run(scenario())
+
+
+def test_release_hands_over_fast() -> None:
+    async def scenario() -> None:
+        server, port, store = await start_fake_lease_api()
+        log: list[tuple[float, str, str]] = []
+        a, b = Pod("a", port, log), Pod("b", port, log)
+        a.start()
+        await until(lambda: a.active)
+        b.start()
+        await asyncio.sleep(0.5)
+        assert not b.active
+        started = time.monotonic()
+        await a.stop()  # cancellation releases the lease
+        await until(lambda: b.active)
+        # Much faster than waiting for the 1.5 s lease to expire.
+        assert time.monotonic() - started < 1.2
+        assert store["gate"]["spec"]["holderIdentity"] == "b"
+        await b.stop()
+        server.close()
+
+    run(scenario())
+
+
+def test_partitioned_leader_steps_down_before_another_takes_over() -> None:
+    async def scenario() -> None:
+        server, port, _ = await start_fake_lease_api()
+        log: list[tuple[float, str, str]] = []
+        a, b = Pod("a", port, log), Pod("b", port, log)
+        a.start()
+        await until(lambda: a.active)
+        b.start()
+        await asyncio.sleep(0.5)
+        a.kube.down = True  # a can no longer renew, and does not release either
+        await until(lambda: b.active)
+        await a.stop()
+        await b.stop()
+        server.close()
+
+        stopped_a = next(t for t, who, what in log if who == "a" and what == "stop")
+        started_b = next(t for t, who, what in log if who == "b" and what == "start")
+        # Fencing: the old leader stopped serving before the new leader started.
+        assert stopped_a <= started_b
+
+    run(scenario())
+
+
+def test_leader_failure_in_work_propagates() -> None:
+    async def scenario() -> None:
+        server, port, _ = await start_fake_lease_api()
+        elector = LeaderElector(Partitionable(port), LeaseConfig("gate", "ns", "a", **FAST))
+
+        async def broken() -> None:
+            raise RuntimeError("bind failed")
+
+        with pytest.raises(RuntimeError, match="bind failed"):
+            await elector.run(broken)
+        server.close()
+
+    run(scenario())

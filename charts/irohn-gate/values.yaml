@@ -10,9 +10,18 @@ keySecret:
   name: irohn-gate-key
   key: secret.key
 
-# Keep this at 1. Replicas share one key, so they would share one EndpointId and fight over
-# the relay connection.
-replicaCount: 1
+# Replicas share one key, so they share one EndpointId. Leader election makes sure only the
+# Lease holder opens the iroh endpoint; the others wait. More than 1 replica needs it.
+replicaCount: 2
+
+leaderElection:
+  enabled: true
+  leaseDuration: 15   # seconds. A standby takes over this long after a hard crash
+  renewDeadline: 10   # the leader stops serving after this long without a renewal
+  retryPeriod: 2
+
+podDisruptionBudget:
+  enabled: true
 
 # Which iroh public key may act as which Kubernetes user and groups.
 # The ConfigMap and the impersonation RBAC are both generated from this list,

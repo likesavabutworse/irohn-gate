@@ -1,3 +1,4 @@
+{{- include "irohn-gate.validate" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,9 +7,10 @@ metadata:
   labels: {{- include "irohn-gate.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
-  # Recreate, not RollingUpdate: two pods with the same key must never run together.
+  # Safe to roll: only the Lease holder serves, and it releases the lease on SIGTERM.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels: {{- include "irohn-gate.selector" . | nindent 6 }}
   template:
@@ -16,6 +18,15 @@ spec:
       labels: {{- include "irohn-gate.selector" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "irohn-gate.name" . }}
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "irohn-gate.selector" . | nindent 20 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -29,12 +40,24 @@ spec:
             - gateway
             - --key-file=/etc/irohn-gate/key/{{ .Values.keySecret.key }}
             - --allowlist=/etc/irohn-gate/allowlist/allowlist.toml
+            {{- if .Values.leaderElection.enabled }}
+            - --leader-elect
+            - --lease-name={{ include "irohn-gate.name" . }}
+            - --lease-namespace={{ .Release.Namespace }}
+            - --identity=$(POD_NAME)
+            - --lease-duration={{ .Values.leaderElection.leaseDuration }}
+            - --renew-deadline={{ .Values.leaderElection.renewDeadline }}
+            - --retry-period={{ .Values.leaderElection.retryPeriod }}
+            {{- end }}
             {{- if not .Values.relay.enabled }}
             - --no-relay
             {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

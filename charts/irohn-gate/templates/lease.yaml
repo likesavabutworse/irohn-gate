@@ -1,0 +1,40 @@
+{{- if .Values.leaderElection.enabled }}
+# Created by the chart so the gateway only needs get and update on this one name.
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: {{ include "irohn-gate.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "irohn-gate.name" . }}-leader
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, update]
+    resourceNames: [{{ include "irohn-gate.name" . | quote }}]
+  # create cannot be limited by name. It lets a replica recreate a deleted lease.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "irohn-gate.name" . }}-leader
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "irohn-gate.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "irohn-gate.name" . }}-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "irohn-gate.name" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
