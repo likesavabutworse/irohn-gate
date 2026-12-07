@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from . import metrics
 from .kube import KubeClient
 from .streams import TransportError
 
@@ -139,6 +140,7 @@ class LeaderElector:
             held = await self._try_acquire_or_renew()
         except (TransportError, OSError, TimeoutError) as exc:
             log.warning("lease call failed: %s", exc)
+            metrics.LEASE_FAILURES.inc()
             return False
         if held:
             self._last_ok = self._clock()
@@ -169,12 +171,16 @@ class LeaderElector:
                 log.info("became leader as %s", self._cfg.identity)
                 was_leader = True
                 self._leading = True
+                metrics.LEADER.set(1)
+                metrics.LEADER_TRANSITIONS.labels("leader").inc()
                 job = asyncio.create_task(work())
                 renewal = asyncio.create_task(self._renew_until_lost())
                 try:
                     await asyncio.wait({job, renewal}, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     self._leading = False
+                    metrics.LEADER.set(0)
+                    metrics.LEADER_TRANSITIONS.labels("standby").inc()
                     for task in (job, renewal):
                         task.cancel()
                     await asyncio.gather(job, renewal, return_exceptions=True)

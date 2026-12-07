@@ -5,6 +5,7 @@ requires-python = ">=3.14"
 dependencies = [
     "h11>=0.16.0",
     "iroh>=1.2.0",
+    "prometheus-client>=0.26.0",
 ]
 
 [dependency-groups]

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import ssl
+from collections.abc import Callable
 from typing import Protocol
 
 import iroh
@@ -121,16 +122,26 @@ class AsyncioWriter:
         transport.abort()
 
 
-async def _pipe(reader: Reader, writer: Writer) -> None:
+async def _pipe(reader: Reader, writer: Writer, on_bytes: Callable[[int], None] | None) -> None:
     while data := await reader.read(65536):
         await writer.write(data)
+        if on_bytes is not None:
+            on_bytes(len(data))
     await writer.finish()
 
 
-async def bridge(ar: Reader, aw: Writer, br: Reader, bw: Writer) -> None:
+async def bridge(
+    ar: Reader,
+    aw: Writer,
+    br: Reader,
+    bw: Writer,
+    *,
+    on_a_to_b: Callable[[int], None] | None = None,
+    on_b_to_a: Callable[[int], None] | None = None,
+) -> None:
     """Copy bytes both ways until both sides reach EOF. On an error, drop both sides."""
-    forward = asyncio.create_task(_pipe(ar, bw))
-    backward = asyncio.create_task(_pipe(br, aw))
+    forward = asyncio.create_task(_pipe(ar, bw, on_a_to_b))
+    backward = asyncio.create_task(_pipe(br, aw, on_b_to_a))
     try:
         await asyncio.gather(forward, backward)
     except TransportError:

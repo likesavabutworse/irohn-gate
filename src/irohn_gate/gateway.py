@@ -7,6 +7,7 @@ from collections.abc import Callable, Coroutine
 
 import iroh
 
+from . import metrics
 from .allowlist import AllowlistStore
 from .proto import (
     ALPN,
@@ -31,7 +32,9 @@ class Gateway:
         allowlist: AllowlistStore,
         upstream: Upstream,
         fence: Callable[[], bool] = lambda: True,
+        access_log: bool = False,
     ):
+        self._access_log = access_log
         # fence() is False when this process may no longer be the leader. Then it serves nothing.
         self._fence = fence
         self._endpoint = endpoint
@@ -45,6 +48,7 @@ class Gateway:
         for client_id in client_ids:
             for conn in list(self._conns.get(client_id, ())):
                 log.warning("revoking connection of %s", client_id[:8])
+                metrics.REVOCATIONS.inc()
                 conn.close(CLOSE_REVOKED, b"revoked")
 
     def _spawn(self, coro: Coroutine[None, None, None]) -> None:
@@ -75,11 +79,15 @@ class Gateway:
             log.info("handshake failed: %s", exc)
             return
         peer = str(conn.remote_id())
-        if conn.alpn() != ALPN or self._allowlist.lookup(peer) is None:
+        entry = self._allowlist.lookup(peer)
+        if conn.alpn() != ALPN or entry is None:
             log.warning("rejected peer %s", peer[:8])
+            metrics.CONNECTIONS.labels("rejected").inc()
             conn.close(CLOSE_UNAUTHORIZED, b"unauthorized")
             return
         log.info("peer %s connected", peer[:8])
+        metrics.CONNECTIONS.labels("accepted").inc()
+        metrics.CONNECTIONS_ACTIVE.labels(entry.label).inc()
         self._conns[peer].add(conn)
         try:
             while True:
@@ -90,11 +98,13 @@ class Gateway:
                 self._spawn(self._handle_stream(peer, bi))
         finally:
             self._conns[peer].discard(conn)
+            metrics.CONNECTIONS_ACTIVE.labels(entry.label).dec()
             log.info("peer %s disconnected", peer[:8])
 
     async def _handle_stream(self, peer: str, bi: iroh.BiStream) -> None:
         reader, writer = wrap_bi(bi)
         if not self._fence():
+            metrics.STREAMS.labels("fenced").inc()
             await writer.abort()
             return
         try:
@@ -103,10 +113,13 @@ class Gateway:
             await writer.abort()
             return
         if kind == STREAM_PING:
+            metrics.STREAMS.labels("ping").inc()
+            metrics.HEARTBEATS.inc()
             await writer.write(STREAM_PING)
             await writer.finish()
             return
         if kind != STREAM_HTTP:
+            metrics.STREAMS.labels("invalid").inc()
             await writer.abort()
             return
         # Look the key up again: the allowlist can change while the connection stays open.
@@ -114,4 +127,16 @@ class Gateway:
         if entry is None:
             await writer.abort()
             return
-        await serve_http(reader, writer, entry.identity, self._upstream)
+        metrics.STREAMS.labels("http").inc()
+        metrics.STREAMS_ACTIVE.labels(entry.label).inc()
+        try:
+            await serve_http(
+                reader,
+                writer,
+                entry.identity,
+                self._upstream,
+                client_label=entry.label,
+                access_log=self._access_log,
+            )
+        finally:
+            metrics.STREAMS_ACTIVE.labels(entry.label).dec()

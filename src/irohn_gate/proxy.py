@@ -13,11 +13,13 @@ except after an upgrade the upstream accepted. That blocks request smuggling.
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import h11
 
+from . import metrics
 from .streams import Reader, TransportError, Writer, bridge
 
 log = logging.getLogger(__name__)
@@ -36,6 +38,19 @@ type Connector = Callable[[], Awaitable[tuple[Reader, Writer]]]
 class Identity:
     user: str
     groups: tuple[str, ...] = ()
+
+
+@dataclass(slots=True)
+class Exchange:
+    """One proxied request, for metrics and the access log."""
+
+    client: str
+    method: str
+    path: str
+    started: float = field(default_factory=time.monotonic)
+    status: int = 0
+    up: int = 0
+    down: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,13 +127,14 @@ async def _reject(client: h11.Connection, writer: Writer, status: int, message: 
 
 
 async def _pump_request(
-    client: h11.Connection, cr: Reader, upstream: h11.Connection, uw: Writer
+    client: h11.Connection, cr: Reader, upstream: h11.Connection, uw: Writer, exch: Exchange
 ) -> None:
     while True:
         event = await _next_event(client, cr)
         if event is h11.PAUSED or isinstance(event, h11.ConnectionClosed):
             raise TransportError("client left before the request was complete")
         if isinstance(event, h11.Data):
+            exch.up += len(event.data)
             await _send(upstream, uw, h11.Data(data=bytes(event.data)))
         elif isinstance(event, h11.EndOfMessage):
             await _send(upstream, uw, h11.EndOfMessage(headers=event.headers))
@@ -126,7 +142,7 @@ async def _pump_request(
 
 
 async def _pump_response(
-    upstream: h11.Connection, ur: Reader, client: h11.Connection, cw: Writer
+    upstream: h11.Connection, ur: Reader, client: h11.Connection, cw: Writer, exch: Exchange
 ) -> bool:
     """Relay the response. Return True if the upstream accepted a protocol switch."""
     while True:
@@ -140,8 +156,11 @@ async def _pump_response(
                 ),
             )
             if event.status_code == 101:
+                exch.status = 101
                 return True
         elif isinstance(event, h11.Response):
+            exch.status = event.status_code
+            metrics.REQUEST_SECONDS.observe(time.monotonic() - exch.started)
             await _send(
                 client,
                 cw,
@@ -150,6 +169,7 @@ async def _pump_response(
                 ),
             )
         elif isinstance(event, h11.Data):
+            exch.down += len(event.data)
             await _send(client, cw, h11.Data(data=bytes(event.data)))
         elif isinstance(event, h11.EndOfMessage):
             await _send(client, cw, h11.EndOfMessage(headers=event.headers))
@@ -165,10 +185,11 @@ async def _relay(
     upstream: h11.Connection,
     ur: Reader,
     uw: Writer,
+    exch: Exchange,
 ) -> bool:
     """Run one request/response exchange. Return True if the client connection can be reused."""
-    t_req = asyncio.create_task(_pump_request(client, cr, upstream, uw))
-    t_resp = asyncio.create_task(_pump_response(upstream, ur, client, cw))
+    t_req = asyncio.create_task(_pump_request(client, cr, upstream, uw, exch))
+    t_resp = asyncio.create_task(_pump_response(upstream, ur, client, cw, exch))
     pending = {t_req, t_resp}
     try:
         while t_resp in pending:
@@ -191,7 +212,19 @@ async def _relay(
             await cw.write(upstream_tail)
         if client_tail:
             await uw.write(client_tail)
-        await bridge(cr, cw, ur, uw)
+        metrics.UPGRADES.labels(exch.client).inc()
+        metrics.UPGRADES_ACTIVE.inc()
+        try:
+            await bridge(
+                cr,
+                cw,
+                ur,
+                uw,
+                on_a_to_b=lambda n: setattr(exch, "up", exch.up + n),
+                on_b_to_a=lambda n: setattr(exch, "down", exch.down + n),
+            )
+        finally:
+            metrics.UPGRADES_ACTIVE.dec()
         return False
     # If the response ended before the request body was read, the connection state is unclear.
     return t_req.done() and client.our_state is h11.DONE and client.their_state is h11.DONE
@@ -203,23 +236,28 @@ async def _serve_one(
     cw: Writer,
     identity: Identity,
     upstream_cfg: Upstream,
+    label: str,
+    access_log: bool,
 ) -> bool:
     try:
         event = await _next_event(client, cr)
     except h11.RemoteProtocolError as exc:
         log.info("bad request from client: %s", exc)
+        metrics.REJECTED.labels("bad_request").inc()
         await _reject(client, cw, 400, "bad request")
         return False
     if not isinstance(event, h11.Request):
         return False
     # Only origin-form targets. This also rejects CONNECT and absolute-form proxy requests.
     if not event.target.startswith(b"/"):
+        metrics.REJECTED.labels("non_origin_target").inc()
         await _reject(client, cw, 400, "only origin-form request targets are accepted")
         return False
 
     names = {name for name, _ in event.headers}
     if b"content-length" in names and b"transfer-encoding" in names:
         # RFC 9112 6.1: conflicting framing is how request smuggling works. h11 accepts it.
+        metrics.REJECTED.labels("ambiguous_framing").inc()
         await _reject(client, cw, 400, "both Content-Length and Transfer-Encoding are set")
         return False
 
@@ -230,27 +268,59 @@ async def _serve_one(
         ur, uw = await upstream_cfg.connect()
     except (TransportError, OSError, TimeoutError) as exc:
         log.warning("upstream connect failed: %s", exc)
+        metrics.UPSTREAM_ERRORS.inc()
+        metrics.REJECTED.labels("upstream_unreachable").inc()
         await _reject(client, cw, 502, "gateway could not reach the Kubernetes API server")
         return False
 
     upstream = h11.Connection(h11.CLIENT, max_incomplete_event_size=MAX_HEAD_BYTES)
+    # The query string is dropped: it can carry selectors and is not needed to read the log.
+    path = event.target.split(b"?", 1)[0].decode("latin-1")
+    exch = Exchange(label, event.method.decode("latin-1"), path)
     try:
         await _send(
             upstream, uw, h11.Request(method=event.method, target=event.target, headers=headers)
         )
-        return await _relay(client, cr, cw, upstream, ur, uw)
+        return await _relay(client, cr, cw, upstream, ur, uw, exch)
     except h11.RemoteProtocolError as exc:
         log.warning("protocol error: %s", exc)
         return False
     finally:
         await uw.abort()
+        _record(exch, access_log)
 
 
-async def serve_http(cr: Reader, cw: Writer, identity: Identity, upstream: Upstream) -> None:
+def _record(exch: Exchange, access_log: bool) -> None:
+    code = f"{exch.status // 100}xx" if exch.status else "none"
+    metrics.REQUESTS.labels(exch.client, code).inc()
+    metrics.BYTES.labels(exch.client, "to_upstream").inc(exch.up)
+    metrics.BYTES.labels(exch.client, "to_client").inc(exch.down)
+    if access_log:
+        log.info(
+            "access client=%s method=%s path=%s status=%d seconds=%.3f up=%d down=%d",
+            exch.client,
+            exch.method,
+            exch.path,
+            exch.status,
+            time.monotonic() - exch.started,
+            exch.up,
+            exch.down,
+        )
+
+
+async def serve_http(
+    cr: Reader,
+    cw: Writer,
+    identity: Identity,
+    upstream: Upstream,
+    *,
+    client_label: str = "unknown",
+    access_log: bool = False,
+) -> None:
     """Serve HTTP/1.1 requests from one client stream until it closes."""
     client = h11.Connection(h11.SERVER, max_incomplete_event_size=MAX_HEAD_BYTES)
     try:
-        while await _serve_one(client, cr, cw, identity, upstream):
+        while await _serve_one(client, cr, cw, identity, upstream, client_label, access_log):
             client.start_next_cycle()
     except (TransportError, h11.LocalProtocolError) as exc:
         log.info("stream ended: %s", exc)

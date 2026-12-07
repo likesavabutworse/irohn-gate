@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import metrics
 from .proxy import Identity
 
 log = logging.getLogger(__name__)
@@ -34,6 +35,11 @@ class ClientEntry:
     id: str
     identity: Identity
     name: str = ""
+
+    @property
+    def label(self) -> str:
+        """Metric label: bounded by the allowlist, and never a raw key unless unnamed."""
+        return self.name or self.id[:8]
 
 
 type Entries = dict[str, ClientEntry]
@@ -97,6 +103,7 @@ class AllowlistStore:
             if self._text is None:
                 raise AllowlistError(f"cannot read {self._path}: {exc}") from exc
             log.error("cannot read allowlist, keeping the current one: %s", exc)
+            metrics.ALLOWLIST_RELOADS.labels("unreadable").inc()
             return False
         if text == self._text:
             return False
@@ -106,9 +113,12 @@ class AllowlistStore:
             if self._text is None:
                 raise
             log.error("invalid allowlist, keeping the current one: %s", exc)
+            metrics.ALLOWLIST_RELOADS.labels("invalid").inc()
             return False
         old = self._entries
         self._text, self._entries = text, new
+        metrics.ALLOWLIST_CLIENTS.set(len(new))
+        metrics.ALLOWLIST_RELOADS.labels("ok").inc()
         # A removed key or a changed mapping both end that key's open connections.
         stale = {cid for cid, entry in old.items() if new.get(cid) != entry}
         log.info("allowlist loaded: %d clients, %d removed or changed", len(new), len(stale))

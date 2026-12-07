@@ -13,6 +13,7 @@ from pathlib import Path
 
 import iroh
 
+from . import metrics
 from .allowlist import AllowlistError, AllowlistStore
 from .client import Tunnel, serve_local
 from .endpoint import bind_endpoint
@@ -51,6 +52,12 @@ def _parser() -> argparse.ArgumentParser:
         "--leader-elect",
         action="store_true",
         help="run several replicas with one key; only the Lease holder opens the endpoint",
+    )
+    gateway.add_argument(
+        "--metrics-addr", help="serve /metrics, /healthz and /readyz here, for example 0.0.0.0:9090"
+    )
+    gateway.add_argument(
+        "--access-log", action="store_true", help="log one line per request (client, method, path)"
     )
     gateway.add_argument("--lease-name", default="irohn-gate")
     gateway.add_argument("--lease-namespace", help="default: the pod namespace")
@@ -131,7 +138,11 @@ async def _run_gateway(args: argparse.Namespace) -> None:
             secret, [ALPN], relay=not args.no_relay, bind_addr=args.bind_addr
         )
         gateway = Gateway(
-            endpoint, store, upstream, fence=elector.holds_lease if elector else lambda: True
+            endpoint,
+            store,
+            upstream,
+            fence=elector.holds_lease if elector else lambda: True,
+            access_log=args.access_log,
         )
         running.append(gateway)
         try:
@@ -146,9 +157,23 @@ async def _run_gateway(args: argparse.Namespace) -> None:
             gc.collect()
 
     if elector is None:
-        await serve()
-    else:
-        await elector.run(serve)
+        metrics.LEADER.set(1)
+    helpers: list[asyncio.Task[None]] = []
+    metrics_server: asyncio.Server | None = None
+    if args.metrics_addr:
+        host, _, port = args.metrics_addr.rpartition(":")
+        metrics_server = await metrics.serve_metrics(host, int(port))
+        helpers.append(asyncio.create_task(metrics.monitor_loop_lag()))
+    try:
+        if elector is None:
+            await serve()
+        else:
+            await elector.run(serve)
+    finally:
+        for task in helpers:
+            task.cancel()
+        if metrics_server is not None:
+            metrics_server.close()
 
 
 async def _run_connect(args: argparse.Namespace) -> None:
