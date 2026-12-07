@@ -2,6 +2,8 @@
 name = "irohn-gate"
 version = "0.1.0"
 requires-python = ">=3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
     "h11>=0.16.0",
     "iroh>=1.2.0",
