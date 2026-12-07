@@ -28,6 +28,7 @@ from irohn_gate.endpoint import bind_endpoint
 from irohn_gate.keys import generate_key_file
 
 CHUNK = b"x" * 16384
+SPAWNED: list[subprocess.Popen[bytes]] = []
 
 
 async def fake_api(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -129,6 +130,7 @@ class Bench:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        SPAWNED.append(self.proc)
         await asyncio.sleep(2.0)
         self.ep = await bind_endpoint(
             bytes.fromhex(self.client_key.read_text().strip()),
@@ -142,6 +144,11 @@ class Bench:
         self.tunnel = Tunnel(self.ep, addr)
         self.server = await serve_local(self.tunnel, "127.0.0.1", 0)
         self.port = int(self.server.sockets[0].getsockname()[1])
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
 
     async def stop(self) -> tuple[float, str]:
         """Stop the gateway. Return its total CPU seconds and its last metrics scrape."""
@@ -203,7 +210,8 @@ async def requests_scenario(workdir: Path, api_port: int, users: int, seconds: f
     print(
         f"requests  users={users:<4} {n / seconds:7.0f} req/s  p50={p50:6.1f} ms  p99={p99:6.1f} ms"
         f"  gateway CPU {cpu_ms:6.2f} ms/req ({cpu_total / seconds * 100:3.0f}% of a core)"
-        f"  loop-lag p99<={lag_p99_ms(text):.0f} ms  RSS {rss / 1024:.0f} MB  errors={errors}"
+        f"  loop-lag p99<={lag_p99_ms(text):.0f} ms  RSS {rss / 1024:.0f} MB  errors={errors}",
+        flush=True,
     )
 
 
@@ -227,7 +235,8 @@ async def streaming_scenario(workdir: Path, api_port: int, streams: int, seconds
     print(
         f"streaming streams={streams:<3} {mb / seconds:7.1f} MB/s"
         f"  gateway CPU {cpu_total / max(mb, 1e-9) * 1000:6.1f} ms/MB"
-        f" ({cpu_total / seconds * 100:3.0f}% of a core)  loop-lag p99<={lag_p99_ms(text):.0f} ms"
+        f" ({cpu_total / seconds * 100:3.0f}% of a core)  loop-lag p99<={lag_p99_ms(text):.0f} ms",
+        flush=True,
     )
 
 
@@ -251,7 +260,8 @@ async def idle_scenario(workdir: Path, api_port: int, watches: int) -> None:
     print(
         f"idle      watches={watches:<4} streams_active={active.group(1) if active else '?'}  "
         f"RSS {base / 1024:.0f} -> {loaded / 1024:.0f} MB  "
-        f"({(loaded - base) / max(watches, 1):.0f} KB per open watch)"
+        f"({(loaded - base) / max(watches, 1):.0f} KB per open watch)",
+        flush=True,
     )
 
 
@@ -272,16 +282,23 @@ async def main() -> None:
     seconds = 5.0 if args.quick else 12.0
     api_port = free_udp_port()
     api = subprocess.Popen([sys.executable, __file__, "--serve-api", str(api_port)])
+    SPAWNED.append(api)
     await asyncio.sleep(1.0)
-    print(f"cores={os.cpu_count()}  python={sys.version.split()[0]}  iroh={iroh.__name__}")
-    with tempfile.TemporaryDirectory() as tmp:
-        for users in (1, 10, 50, 200):
-            await requests_scenario(Path(tempfile.mkdtemp(dir=tmp)), api_port, users, seconds)
-        for streams in (1, 10):
-            await streaming_scenario(Path(tempfile.mkdtemp(dir=tmp)), api_port, streams, seconds)
-        for watches in (100, 500):
-            await idle_scenario(Path(tempfile.mkdtemp(dir=tmp)), api_port, watches)
-    api.terminate()
+    print(f"cores={os.cpu_count()}  python={sys.version.split()[0]}", flush=True)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for users in (1, 10, 50, 200):
+                await requests_scenario(Path(tempfile.mkdtemp(dir=tmp)), api_port, users, seconds)
+            for streams in (1, 10):
+                await streaming_scenario(
+                    Path(tempfile.mkdtemp(dir=tmp)), api_port, streams, seconds
+                )
+            for watches in (100, 500):
+                await idle_scenario(Path(tempfile.mkdtemp(dir=tmp)), api_port, watches)
+    finally:
+        for proc in SPAWNED:
+            if proc.poll() is None:
+                proc.kill()
 
 
 if __name__ == "__main__":

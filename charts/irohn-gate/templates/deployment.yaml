@@ -16,6 +16,12 @@ spec:
   template:
     metadata:
       labels: {{- include "irohn-gate.selector" . | nindent 8 }}
+      {{- if .Values.metrics.enabled }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+      {{- end }}
     spec:
       serviceAccountName: {{ include "irohn-gate.name" . }}
       terminationGracePeriodSeconds: 30
@@ -52,9 +58,28 @@ spec:
             {{- if not .Values.relay.enabled }}
             - --no-relay
             {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-addr=0.0.0.0:{{ .Values.metrics.port }}
+            {{- end }}
+            {{- if .Values.accessLog }}
+            - --access-log
+            {{- end }}
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
+          {{- if .Values.metrics.enabled }}
+          ports:
+            - {name: metrics, containerPort: {{ .Values.metrics.port }}}
+          # The probes only prove the process and its event loop are alive. A standby is Ready
+          # too, so rollouts and the PodDisruptionBudget keep working.
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 6
+          readinessProbe:
+            httpGet: {path: /readyz, port: metrics}
+            periodSeconds: 5
+          {{- end }}
           env:
             - name: POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}

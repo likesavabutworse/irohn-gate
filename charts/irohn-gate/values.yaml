@@ -35,13 +35,26 @@ clients: []
 # Refuse system:masters unless this is true. Do not enable it casually.
 allowSystemMasters: false
 
+metrics:
+  enabled: true      # serves /metrics, /healthz and /readyz on this port, cluster-internal only
+  port: 9090
+  podMonitor:
+    enabled: false   # needs the Prometheus Operator CRDs
+    interval: 30s
+  # With networkPolicy.enabled, the namespace that may scrape. Empty means nothing may.
+  scrapeFromNamespaceSelector: {}
+
+accessLog: false     # one log line per request: client name, method, path (no query), status
+
 relay:
   enabled: true      # false needs direct UDP reachability between client and gateway
 
 extraArgs: []
 
+# No CPU limit on purpose: CPU throttling stalls the event loop, which
+# shows up as request latency and missed heartbeats. Raise the memory limit with open watches.
 resources:
-  requests: {cpu: 50m, memory: 64Mi}
+  requests: {cpu: 200m, memory: 128Mi}
   limits: {memory: 256Mi}
 
 networkPolicy:
