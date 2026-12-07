@@ -378,15 +378,25 @@ def _record(exch: Exchange, access_log: bool) -> None:
     metrics.BYTES.labels(exch.client, "to_upstream").inc(exch.up)
     metrics.BYTES.labels(exch.client, "to_client").inc(exch.down)
     if access_log:
+        seconds = time.monotonic() - exch.started
         log.info(
             "access client=%s method=%s path=%s status=%d seconds=%.3f up=%d down=%d",
             exch.client,
             exch.method,
             exch.path,
             exch.status,
-            time.monotonic() - exch.started,
+            seconds,
             exch.up,
             exch.down,
+            extra={
+                "client": exch.client,
+                "method": exch.method,
+                "path": exch.path,
+                "status": exch.status,
+                "seconds": round(seconds, 3),
+                "bytes_up": exch.up,
+                "bytes_down": exch.down,
+            },
         )
 
 

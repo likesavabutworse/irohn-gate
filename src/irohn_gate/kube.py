@@ -1,82 +1,118 @@
-"""Minimal Kubernetes API client for the gateway's own calls (leader election).
+"""Lease access for leader election, on kubernetes-asyncio.
 
 This talks to the API server as the gateway service account. It does not go through the
-impersonation proxy.
+impersonation proxy. The library handles TLS, serialization and token refresh.
 """
 
-import asyncio
-import json
-from dataclasses import dataclass
-from typing import Any
+import time
+from pathlib import Path
+from typing import Protocol
 
-import h11
-
-from .proxy import MAX_HEAD_BYTES, READ_SIZE, Upstream
-from .streams import TransportError
+import aiohttp
+from kubernetes_asyncio.client import (
+    ApiClient,
+    Configuration,
+    CoordinationV1Api,
+    V1Lease,
+)
+from kubernetes_asyncio.client.exceptions import ApiException
 
 REQUEST_TIMEOUT = 5.0
+TOKEN_CACHE_SECONDS = 5.0
+_NOT_FOUND = 404
+_CONFLICT = 409
 
 
-@dataclass(frozen=True, slots=True)
-class Response:
-    status: int
-    body: dict[str, Any]
+class LeaseError(Exception):
+    """A Lease call failed in a way that is not a normal "not found" or "conflict"."""
 
 
-class KubeClient:
-    def __init__(self, upstream: Upstream) -> None:
-        self._upstream = upstream
+class LeaseClient(Protocol):
+    async def read(self, name: str, namespace: str) -> V1Lease | None:
+        """Return the Lease, or None if it does not exist."""
+        ...
 
-    async def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Response:
-        return await asyncio.wait_for(self._request(method, path, body), REQUEST_TIMEOUT)
+    async def create(self, namespace: str, lease: V1Lease) -> bool:
+        """Create the Lease. Return False if it already exists."""
+        ...
 
-    async def _request(self, method: str, path: str, body: dict[str, Any] | None) -> Response:
-        payload = json.dumps(body).encode() if body is not None else b""
-        headers = [
-            (b"host", self._upstream.host_header),
-            (b"accept", b"application/json"),
-            (b"connection", b"close"),
-            (b"content-length", str(len(payload)).encode()),
-        ]
-        if body is not None:
-            headers.append((b"content-type", b"application/json"))
-        token = self._upstream.token()
-        if token:
-            headers.append((b"authorization", b"Bearer " + token.encode()))
+    async def replace(self, name: str, namespace: str, lease: V1Lease) -> bool:
+        """Replace the Lease. Return False on a resourceVersion conflict."""
+        ...
 
-        reader, writer = await self._upstream.connect()
-        conn = h11.Connection(h11.CLIENT, max_incomplete_event_size=MAX_HEAD_BYTES)
+    async def close(self) -> None: ...
+
+
+class KubeLeaseClient:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        tls: bool = True,
+        ca_file: Path | None = None,
+        token_file: Path | None = None,
+    ) -> None:
+        self._config = Configuration()
+        self._config.host = f"{'https' if tls else 'http'}://{host}:{port}"
+        self._config.ssl_ca_cert = str(ca_file) if ca_file else None
+        self._token_file = token_file
+        self._token_at = 0.0
+        if token_file is not None:
+            self._config.api_key_prefix["BearerToken"] = "Bearer"
+            self._config.refresh_api_key_hook = self._refresh_token
+        self._client: ApiClient | None = None
+
+    def _refresh_token(self, config: Configuration) -> None:
+        # Bound service account tokens rotate. Re-read every few seconds.
+        if self._token_file is not None and time.monotonic() - self._token_at > TOKEN_CACHE_SECONDS:
+            config.api_key["BearerToken"] = self._token_file.read_text().strip()
+            self._token_at = time.monotonic()
+
+    def _api(self) -> CoordinationV1Api:
+        if self._client is None:
+            self._client = ApiClient(self._config)  # needs a running loop, so it is lazy
+        return CoordinationV1Api(self._client)
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+
+    async def read(self, name: str, namespace: str) -> V1Lease | None:
         try:
-            events: list[h11.Event] = [h11.Request(method=method, target=path, headers=headers)]
-            if payload:
-                events.append(h11.Data(data=payload))
-            events.append(h11.EndOfMessage())
-            for event in events:
-                await writer.write(conn.send(event) or b"")
-            status = 0
-            chunks: list[bytes] = []
-            while True:
-                event = conn.next_event()
-                if isinstance(event, h11.Response):
-                    status = event.status_code
-                elif isinstance(event, h11.Data):
-                    chunks.append(bytes(event.data))
-                elif isinstance(event, h11.EndOfMessage):
-                    break
-                elif isinstance(event, type):  # NEED_DATA or PAUSED
-                    data = await reader.read(READ_SIZE)
-                    if data == b"" and conn.their_state is h11.SEND_BODY:
-                        raise TransportError("API server closed the connection early")
-                    conn.receive_data(data)
-                elif isinstance(event, h11.ConnectionClosed):
-                    raise TransportError("API server closed the connection early")
-        except h11.ProtocolError as exc:
-            raise TransportError(f"bad response from the API server: {exc}") from exc
-        finally:
-            await writer.abort()
-        raw = b"".join(chunks)
+            return await self._api().read_namespaced_lease(
+                name, namespace, _request_timeout=REQUEST_TIMEOUT
+            )
+        except ApiException as exc:
+            if exc.status == _NOT_FOUND:
+                return None
+            raise LeaseError(f"reading the lease returned HTTP {exc.status}") from exc
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise LeaseError(f"reading the lease failed: {exc}") from exc
+
+    async def create(self, namespace: str, lease: V1Lease) -> bool:
         try:
-            parsed = json.loads(raw) if raw else {}
-        except json.JSONDecodeError as exc:
-            raise TransportError(f"API server sent invalid JSON (status {status})") from exc
-        return Response(status, parsed if isinstance(parsed, dict) else {})
+            await self._api().create_namespaced_lease(
+                namespace, lease, _request_timeout=REQUEST_TIMEOUT
+            )
+        except ApiException as exc:
+            if exc.status == _CONFLICT:
+                return False
+            raise LeaseError(f"creating the lease returned HTTP {exc.status}") from exc
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise LeaseError(f"creating the lease failed: {exc}") from exc
+        return True
+
+    async def replace(self, name: str, namespace: str, lease: V1Lease) -> bool:
+        try:
+            await self._api().replace_namespaced_lease(
+                name, namespace, lease, _request_timeout=REQUEST_TIMEOUT
+            )
+        except ApiException as exc:
+            if exc.status == _CONFLICT:
+                return False
+            raise LeaseError(f"updating the lease returned HTTP {exc.status}") from exc
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise LeaseError(f"updating the lease failed: {exc}") from exc
+        return True

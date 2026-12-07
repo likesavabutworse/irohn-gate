@@ -10,8 +10,11 @@ import socket
 import sys
 from collections.abc import Coroutine
 from pathlib import Path
+from typing import TextIO
 
 import iroh
+import yaml
+from pythonjsonlogger.json import JsonFormatter
 
 from . import metrics
 from .allowlist import AllowlistError, AllowlistStore
@@ -19,17 +22,19 @@ from .client import Tunnel, serve_local
 from .endpoint import bind_endpoint
 from .gateway import Gateway
 from .keys import endpoint_id_of, generate_key_file, load_secret_bytes
-from .kube import KubeClient
+from .kube import KubeLeaseClient
 from .leader import LeaderElector, LeaseConfig
 from .proto import ALPN
 from .upstream import SA_DIR, make_upstream
 
 DEFAULT_LISTEN = "127.0.0.1:8001"
+log = logging.getLogger(__name__)
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="irohn-gate", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--log-format", choices=("text", "json"), default="text")
     sub = parser.add_subparsers(dest="command", required=True)
 
     keygen = sub.add_parser("keygen", help="create a secret key file and print its EndpointId")
@@ -81,22 +86,35 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def kubeconfig(listen: str, name: str) -> str:
-    return f"""apiVersion: v1
-kind: Config
-clusters:
-- name: {name}
-  cluster:
-    server: http://{listen}
-contexts:
-- name: {name}
-  context:
-    cluster: {name}
-    user: {name}
-users:
-- name: {name}
-  user: {{}}
-current-context: {name}
-"""
+    """A kubeconfig with no credentials: the gateway supplies the identity."""
+    config = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "clusters": [{"name": name, "cluster": {"server": f"http://{listen}"}}],
+        "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
+        "users": [{"name": name, "user": {}}],
+        "current-context": name,
+    }
+    text = yaml.safe_dump(config, sort_keys=False)
+    assert isinstance(text, str)  # noqa: S101 - narrows the untyped PyYAML return
+    return text
+
+
+def configure_logging(fmt: str, verbose: bool, stream: TextIO | None = None) -> None:
+    """Log to stderr. JSON suits log pipelines: one object per line, extra fields kept."""
+    handler = logging.StreamHandler(stream or sys.stderr)
+    if fmt == "json":
+        handler.setFormatter(
+            JsonFormatter(
+                "%(asctime)s %(levelname)s %(name)s %(message)s",
+                rename_fields={"asctime": "time", "levelname": "level", "name": "logger"},
+            )
+        )
+    else:
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO, handlers=[handler], force=True
+    )
 
 
 async def _run_gateway(args: argparse.Namespace) -> None:
@@ -116,13 +134,23 @@ async def _run_gateway(args: argparse.Namespace) -> None:
             gateway.revoke(ids)
 
     store = AllowlistStore(args.allowlist, on_removed=revoke)
-    print(f"gateway endpoint id: {endpoint_id_of(secret)}", flush=True)
+    # A log record, not print: in JSON mode every line on both streams must be JSON.
+    gateway_id = endpoint_id_of(secret)
+    log.info("gateway endpoint id %s", gateway_id, extra={"endpoint_id": gateway_id})
 
     elector: LeaderElector | None = None
+    lease_client: KubeLeaseClient | None = None
     if args.leader_elect:
         namespace = args.lease_namespace or (SA_DIR / "namespace").read_text().strip()
+        lease_client = KubeLeaseClient(
+            args.upstream_host,
+            args.upstream_port,
+            tls=not args.no_tls,
+            ca_file=None if args.no_tls else args.ca_file,
+            token_file=None if args.no_tls else args.token_file,
+        )
         elector = LeaderElector(
-            KubeClient(upstream),
+            lease_client,
             LeaseConfig(
                 name=args.lease_name,
                 namespace=namespace,
@@ -174,6 +202,8 @@ async def _run_gateway(args: argparse.Namespace) -> None:
             task.cancel()
         if metrics_server is not None:
             metrics_server.close()
+        if lease_client is not None:
+            await lease_client.close()
 
 
 async def _run_connect(args: argparse.Namespace) -> None:
@@ -210,11 +240,7 @@ def _run(coro: Coroutine[None, None, None]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+    configure_logging(args.log_format, args.verbose)
     try:
         match args.command:
             case "keygen":

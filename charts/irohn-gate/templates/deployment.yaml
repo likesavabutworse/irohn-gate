@@ -43,6 +43,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
+            - --log-format={{ .Values.logFormat }}
             - gateway
             - --key-file=/etc/irohn-gate/key/{{ .Values.keySecret.key }}
             - --allowlist=/etc/irohn-gate/allowlist/allowlist.toml

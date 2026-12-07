@@ -3,32 +3,44 @@
 import asyncio
 import time
 from collections.abc import Callable
-from typing import Any, override
+from typing import override
 
 import pytest
+from kubernetes_asyncio.client import V1Lease
 
-from irohn_gate.kube import KubeClient, Response
+from irohn_gate.kube import KubeLeaseClient, LeaseError
 from irohn_gate.leader import LeaderElector, LeaseConfig
-from irohn_gate.streams import TransportError
-from irohn_gate.upstream import make_upstream
 
 from .fakes import run, start_fake_lease_api
 
 FAST = {"lease_duration": 1.5, "renew_deadline": 1.0, "retry_period": 0.2}
 
 
-class Partitionable(KubeClient):
+class Partitionable(KubeLeaseClient):
     """A client that can lose its connection to the API server, as a partitioned pod would."""
 
     def __init__(self, port: int) -> None:
-        super().__init__(make_upstream("127.0.0.1", port, tls=False))
+        super().__init__("127.0.0.1", port, tls=False)
         self.down = False
 
-    @override
-    async def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Response:
+    def _check(self) -> None:
         if self.down:
-            raise TransportError("partitioned")
-        return await super().request(method, path, body)
+            raise LeaseError("partitioned")
+
+    @override
+    async def read(self, name: str, namespace: str) -> V1Lease | None:
+        self._check()
+        return await super().read(name, namespace)
+
+    @override
+    async def create(self, namespace: str, lease: V1Lease) -> bool:
+        self._check()
+        return await super().create(namespace, lease)
+
+    @override
+    async def replace(self, name: str, namespace: str, lease: V1Lease) -> bool:
+        self._check()
+        return await super().replace(name, namespace, lease)
 
 
 class Pod:
@@ -58,6 +70,7 @@ class Pod:
         assert self.task is not None
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
+        await self.kube.close()
 
 
 async def until(predicate: Callable[[], bool], wait: float = 8.0) -> None:
@@ -140,13 +153,15 @@ def test_partitioned_leader_steps_down_before_another_takes_over() -> None:
 def test_leader_failure_in_work_propagates() -> None:
     async def scenario() -> None:
         server, port, _ = await start_fake_lease_api()
-        elector = LeaderElector(Partitionable(port), LeaseConfig("gate", "ns", "a", **FAST))
+        kube = Partitionable(port)
+        elector = LeaderElector(kube, LeaseConfig("gate", "ns", "a", **FAST))
 
         async def broken() -> None:
             raise RuntimeError("bind failed")
 
         with pytest.raises(RuntimeError, match="bind failed"):
             await elector.run(broken)
+        await kube.close()
         server.close()
 
     run(scenario())

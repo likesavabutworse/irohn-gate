@@ -44,6 +44,8 @@ metrics:
   # With networkPolicy.enabled, the namespace that may scrape. Empty means nothing may.
   scrapeFromNamespaceSelector: {}
 
+logFormat: json     # json or text. JSON is one object per line, for log pipelines
+
 accessLog: false     # one log line per request: client name, method, path (no query), status
 
 relay:

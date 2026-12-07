@@ -20,9 +20,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from kubernetes_asyncio.client import V1Lease, V1LeaseSpec, V1ObjectMeta
+
 from . import metrics
-from .kube import KubeClient
-from .streams import TransportError
+from .kube import LeaseClient, LeaseError
 
 log = logging.getLogger(__name__)
 
@@ -41,14 +42,10 @@ class LeaseConfig:
             raise ValueError("need retry_period < renew_deadline < lease_duration")
 
 
-def _now_micro() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
 class LeaderElector:
     def __init__(
         self,
-        kube: KubeClient,
+        kube: LeaseClient,
         config: LeaseConfig,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -64,81 +61,78 @@ class LeaderElector:
         """True only while the last successful renewal is recent. Used to fence a stalled leader."""
         return self._leading and self._clock() - self._last_ok < self._cfg.renew_deadline
 
-    @property
-    def _path(self) -> str:
-        return (
-            f"/apis/coordination.k8s.io/v1/namespaces/{self._cfg.namespace}/leases/{self._cfg.name}"
+    def _spec(self, previous: V1LeaseSpec | None, *, holder: str) -> V1LeaseSpec:
+        mine = previous is not None and previous.holder_identity == self._cfg.identity
+        transitions = (previous.lease_transitions or 0) if previous is not None else 0
+        now = datetime.now(UTC)
+        acquired = previous.acquire_time if mine and previous else None
+        return V1LeaseSpec(
+            holder_identity=holder,
+            lease_duration_seconds=int(self._cfg.lease_duration),
+            acquire_time=acquired or now,
+            renew_time=now,
+            lease_transitions=transitions if mine or not holder else transitions + 1,
         )
-
-    def _spec(self, *, holder: str, previous: dict[str, Any]) -> dict[str, Any]:
-        mine = previous.get("holderIdentity") == self._cfg.identity
-        transitions = int(previous.get("leaseTransitions") or 0)
-        now = _now_micro()
-        return {
-            "holderIdentity": holder,
-            "leaseDurationSeconds": int(self._cfg.lease_duration),
-            "acquireTime": previous.get("acquireTime", now) if mine else now,
-            "renewTime": now,
-            "leaseTransitions": transitions if mine or not holder else transitions + 1,
-        }
 
     async def _try_acquire_or_renew(self) -> bool:
         """Return True if this pod holds the lease after the call."""
-        got = await self._kube.request("GET", self._path)
-        if got.status == 404:
-            lease = {
-                "apiVersion": "coordination.k8s.io/v1",
-                "kind": "Lease",
-                "metadata": {"name": self._cfg.name, "namespace": self._cfg.namespace},
-                "spec": self._spec(holder=self._cfg.identity, previous={}),
-            }
-            created = await self._kube.request("POST", self._path.rsplit("/", 1)[0], lease)
-            return created.status == 201
-        if got.status != 200:
-            raise TransportError(f"reading the lease returned HTTP {got.status}")
+        cfg = self._cfg
+        lease = await self._kube.read(cfg.name, cfg.namespace)
+        if lease is None:
+            fresh = V1Lease(
+                api_version="coordination.k8s.io/v1",
+                kind="Lease",
+                metadata=V1ObjectMeta(name=cfg.name, namespace=cfg.namespace),
+                spec=self._spec(None, holder=cfg.identity),
+            )
+            return await self._kube.create(cfg.namespace, fresh)
 
-        spec: dict[str, Any] = got.body.get("spec", {})
-        holder = str(spec.get("holderIdentity") or "")
-        record = (holder, str(spec.get("renewTime")), int(spec.get("leaseTransitions") or 0))
+        # A Lease the chart created has no spec yet, whatever the library's type says.
+        spec: V1LeaseSpec | None = lease.spec
+        holder = (spec.holder_identity if spec else None) or ""
+        renewed = spec.renew_time.isoformat() if spec and spec.renew_time else ""
+        record = (holder, renewed, (spec.lease_transitions if spec else 0) or 0)
         now = self._clock()
         if record != self._observed:
             self._observed, self._observed_at = record, now
-        their_duration = float(spec.get("leaseDurationSeconds") or self._cfg.lease_duration)
+        their_duration = float(
+            (spec.lease_duration_seconds if spec else None) or cfg.lease_duration
+        )
         expired = now - self._observed_at > their_duration
-        if holder not in ("", self._cfg.identity) and not expired:
+        if holder not in ("", cfg.identity) and not expired:
             return False
 
-        lease = got.body
-        lease["spec"] = self._spec(holder=self._cfg.identity, previous=spec)
-        # The body carries metadata.resourceVersion, so a concurrent writer causes a 409.
-        updated = await self._kube.request("PUT", self._path, lease)
-        if updated.status == 200:
-            new = updated.body.get("spec", {})
-            self._observed = (
-                self._cfg.identity,
-                str(new.get("renewTime")),
-                int(new.get("leaseTransitions") or 0),
-            )
-            self._observed_at = self._clock()
-            return True
-        return False
+        lease.spec = self._spec(spec, holder=cfg.identity)
+        # The object carries metadata.resourceVersion, so a concurrent writer causes a conflict.
+        if not await self._kube.replace(cfg.name, cfg.namespace, lease):
+            return False
+        new = lease.spec
+        self._observed = (
+            cfg.identity,
+            new.renew_time.isoformat() if new.renew_time else "",
+            new.lease_transitions or 0,
+        )
+        self._observed_at = self._clock()
+        return True
 
     async def _release(self) -> None:
+        cfg = self._cfg
         try:
-            got = await self._kube.request("GET", self._path)
-            spec = got.body.get("spec", {})
-            if got.status != 200 or spec.get("holderIdentity") != self._cfg.identity:
+            lease = await self._kube.read(cfg.name, cfg.namespace)
+            current: V1LeaseSpec | None = lease.spec if lease is not None else None
+            if lease is None or current is None or current.holder_identity != cfg.identity:
                 return
-            got.body["spec"] = {**spec, "holderIdentity": "", "leaseDurationSeconds": 1}
-            await self._kube.request("PUT", self._path, got.body)
+            current.holder_identity = ""
+            current.lease_duration_seconds = 1
+            await self._kube.replace(cfg.name, cfg.namespace, lease)
             log.info("released the lease")
-        except (TransportError, OSError, TimeoutError) as exc:
+        except (LeaseError, OSError, TimeoutError) as exc:
             log.warning("could not release the lease: %s", exc)
 
     async def _attempt(self) -> bool:
         try:
             held = await self._try_acquire_or_renew()
-        except (TransportError, OSError, TimeoutError) as exc:
+        except (LeaseError, OSError, TimeoutError) as exc:
             log.warning("lease call failed: %s", exc)
             metrics.LEASE_FAILURES.inc()
             return False
