@@ -13,6 +13,12 @@ class TransportError(Exception):
     """A stream failed or was reset. The message is safe to log."""
 
 
+def describe(exc: BaseException) -> str:
+    """One line that says why. `str()` of an iroh error is empty; the text is in `message()`."""
+    text = exc.message() if isinstance(exc, iroh.IrohError) else str(exc)
+    return " ".join(text.split()) or type(exc).__name__
+
+
 class Reader(Protocol):
     async def read(self, n: int) -> bytes:
         """Return up to n bytes. Return b"" at end of stream."""
@@ -49,7 +55,7 @@ class IrohReader:
         try:
             return await self._stream.read(n)
         except iroh.IrohError as exc:
-            raise TransportError(f"iroh read failed: {exc}") from exc
+            raise TransportError(f"iroh read failed: {describe(exc)}") from exc
 
     def at_eof(self) -> bool:
         return False
@@ -68,7 +74,7 @@ class IrohWriter:
         try:
             await self._stream.write_all(data)
         except iroh.IrohError as exc:
-            raise TransportError(f"iroh write failed: {exc}") from exc
+            raise TransportError(f"iroh write failed: {describe(exc)}") from exc
 
     def is_closing(self) -> bool:
         return False

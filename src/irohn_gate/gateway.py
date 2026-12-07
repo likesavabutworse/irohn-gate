@@ -18,7 +18,7 @@ from .proto import (
     STREAM_PING,
 )
 from .proxy import Upstream, serve_http
-from .streams import TransportError, wrap_bi
+from .streams import TransportError, describe, wrap_bi
 
 log = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ class Gateway:
         try:
             conn = await (await incoming.accept()).connect()
         except iroh.IrohError as exc:
-            log.info("handshake failed: %s", exc)
+            log.info("handshake failed: %s", describe(exc))
             return
         peer = str(conn.remote_id())
         entry = self._allowlist.lookup(peer)

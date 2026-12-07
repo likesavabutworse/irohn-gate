@@ -14,6 +14,7 @@ from .streams import (
     IrohWriter,
     TransportError,
     bridge,
+    describe,
     wrap_bi,
 )
 
@@ -106,7 +107,7 @@ class Tunnel:
         try:
             return await asyncio.wait_for(self._endpoint.connect(self._gateway, ALPN), DIAL_TIMEOUT)
         except (iroh.IrohError, TimeoutError) as exc:
-            raise TunnelError(f"cannot reach the gateway: {exc or type(exc).__name__}") from exc
+            raise TunnelError(f"cannot reach the gateway: {describe(exc)}") from exc
 
     async def _connection(self, *, fresh: bool = False) -> iroh.Connection:
         async with self._lock:
@@ -125,7 +126,9 @@ class Tunnel:
         try:
             return await self._open_http(conn)
         except (iroh.IrohError, TransportError) as exc:
-            raise TunnelError(self.close_reason() or f"cannot open a stream: {exc}") from exc
+            raise TunnelError(
+                self.close_reason() or f"cannot open a stream: {describe(exc)}"
+            ) from exc
 
     @staticmethod
     async def _open_http(conn: iroh.Connection) -> tuple[IrohReader, IrohWriter]:
