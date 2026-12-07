@@ -4,7 +4,8 @@ import logging
 
 import yaml
 
-from irohn_gate.cli import configure_logging, kubeconfig
+from irohn_gate.cli import configure_logging
+from irohn_gate.kubeconfig import kubeconfig
 
 
 def test_kubeconfig_round_trips_awkward_names() -> None:

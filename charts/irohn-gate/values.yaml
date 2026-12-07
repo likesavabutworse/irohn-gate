@@ -31,6 +31,9 @@ clients: []
 #   name: alice laptop
 #   user: alice@example.com
 #   groups: [platform-readonly]
+# - id: <64 hex characters>
+#   name: bob laptop
+#   mode: passthrough   # raw TLS to the API server; bob keeps their own Kubernetes credentials
 
 # Refuse system:masters unless this is true. Do not enable it casually.
 allowSystemMasters: false

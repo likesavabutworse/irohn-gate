@@ -6,6 +6,10 @@ File format (TOML), meant to be a GitOps-managed ConfigMap:
     id = "<64 hex characters>"
     user = "alice@example.com"
     groups = ["readonly"]
+
+    [[clients]]
+    id = "<64 hex characters>"
+    mode = "passthrough"   # no user or groups: the client brings its own Kubernetes credentials
 """
 
 import asyncio
@@ -33,7 +37,7 @@ class AllowlistError(ValueError):
 @dataclass(frozen=True, slots=True)
 class ClientEntry:
     id: str
-    identity: Identity
+    identity: Identity | None  # None: passthrough
     name: str = ""
 
     @property
@@ -59,24 +63,35 @@ def parse_allowlist(text: str) -> Entries:
         client_id = str(item.get("id", "")).lower()
         if not _ID_RE.fullmatch(client_id):
             raise AllowlistError(f"{where}: id must be 64 hex characters")
-        user = item.get("user")
-        if not isinstance(user, str) or not user:
-            raise AllowlistError(f"{where}: user is required")
-        groups = item.get("groups", [])
-        if not isinstance(groups, list) or not all(isinstance(g, str) and g for g in groups):
-            raise AllowlistError(f"{where}: groups must be a list of non-empty strings")
-        if _DANGEROUS_GROUP in groups and not allow_masters:
-            raise AllowlistError(
-                f"{where}: group {_DANGEROUS_GROUP} needs allow_system_masters = true"
-            )
+        identity = _parse_identity(item, where, allow_masters)
         if client_id in entries:
             raise AllowlistError(f"{where}: duplicate id {client_id[:8]}")
         entries[client_id] = ClientEntry(
             id=client_id,
-            identity=Identity(user=user, groups=tuple(groups)),
+            identity=identity,
             name=str(item.get("name", "")),
         )
     return entries
+
+
+def _parse_identity(item: dict[str, object], where: str, allow_masters: bool) -> Identity | None:
+    mode = item.get("mode", "impersonate")
+    if mode == "passthrough":
+        # Reject rather than ignore: the author expects the mapping to apply.
+        if "user" in item or "groups" in item:
+            raise AllowlistError(f"{where}: passthrough takes no user or groups")
+        return None
+    if mode != "impersonate":
+        raise AllowlistError(f"{where}: mode must be impersonate or passthrough")
+    user = item.get("user")
+    if not isinstance(user, str) or not user:
+        raise AllowlistError(f"{where}: user is required")
+    groups = item.get("groups", [])
+    if not isinstance(groups, list) or not all(isinstance(g, str) and g for g in groups):
+        raise AllowlistError(f"{where}: groups must be a list of non-empty strings")
+    if _DANGEROUS_GROUP in groups and not allow_masters:
+        raise AllowlistError(f"{where}: group {_DANGEROUS_GROUP} needs allow_system_masters = true")
+    return Identity(user=user, groups=tuple(str(g) for g in groups))
 
 
 class AllowlistStore:

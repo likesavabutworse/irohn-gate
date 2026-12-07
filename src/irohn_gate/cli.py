@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TextIO
 
 import iroh
-import yaml
 from pythonjsonlogger.json import JsonFormatter
 
 from . import metrics
@@ -23,6 +22,7 @@ from .endpoint import bind_endpoint
 from .gateway import Gateway
 from .keys import endpoint_id_of, generate_key_file, load_secret_bytes
 from .kube import KubeLeaseClient
+from .kubeconfig import default_source, kubeconfig, passthrough_kubeconfig
 from .leader import LeaderElector, LeaseConfig
 from .proto import ALPN
 from .upstream import SA_DIR, make_upstream
@@ -82,22 +82,16 @@ def _parser() -> argparse.ArgumentParser:
     kube = sub.add_parser("kubeconfig", help="print a kubeconfig for the local listener")
     kube.add_argument("--listen", default=DEFAULT_LISTEN)
     kube.add_argument("--name", default="irohn-gate")
+    kube.add_argument(
+        "--passthrough",
+        action="store_true",
+        help="keep your own Kubernetes credentials, copied from an existing kubeconfig context",
+    )
+    kube.add_argument(
+        "--from", dest="source", type=Path, help="default: $KUBECONFIG or ~/.kube/config"
+    )
+    kube.add_argument("--context", help="context to copy; default: the current context")
     return parser
-
-
-def kubeconfig(listen: str, name: str) -> str:
-    """A kubeconfig with no credentials: the gateway supplies the identity."""
-    config = {
-        "apiVersion": "v1",
-        "kind": "Config",
-        "clusters": [{"name": name, "cluster": {"server": f"http://{listen}"}}],
-        "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
-        "users": [{"name": name, "user": {}}],
-        "current-context": name,
-    }
-    text = yaml.safe_dump(config, sort_keys=False)
-    assert isinstance(text, str)  # noqa: S101 - narrows the untyped PyYAML return
-    return text
 
 
 def configure_logging(fmt: str, verbose: bool, stream: TextIO | None = None) -> None:
@@ -251,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
                 _run(_run_gateway(args))
             case "connect":
                 _run(_run_connect(args))
+            case "kubeconfig" if args.passthrough:
+                source = args.source or default_source()
+                print(passthrough_kubeconfig(source, args.context, args.listen, args.name), end="")
             case "kubeconfig":
                 print(kubeconfig(args.listen, args.name), end="")
     except (AllowlistError, OSError, ValueError) as exc:

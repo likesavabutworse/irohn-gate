@@ -17,7 +17,7 @@ from .proto import (
     STREAM_HTTP,
     STREAM_PING,
 )
-from .proxy import Upstream, serve_http
+from .proxy import Upstream, serve_http, serve_passthrough
 from .streams import TransportError, describe, wrap_bi
 
 log = logging.getLogger(__name__)
@@ -130,13 +130,22 @@ class Gateway:
         metrics.STREAMS.labels("http").inc()
         metrics.STREAMS_ACTIVE.labels(entry.label).inc()
         try:
-            await serve_http(
-                reader,
-                writer,
-                entry.identity,
-                self._upstream,
-                client_label=entry.label,
-                access_log=self._access_log,
-            )
+            if entry.identity is None:
+                await serve_passthrough(
+                    reader,
+                    writer,
+                    self._upstream,
+                    client_label=entry.label,
+                    access_log=self._access_log,
+                )
+            else:
+                await serve_http(
+                    reader,
+                    writer,
+                    entry.identity,
+                    self._upstream,
+                    client_label=entry.label,
+                    access_log=self._access_log,
+                )
         finally:
             metrics.STREAMS_ACTIVE.labels(entry.label).dec()

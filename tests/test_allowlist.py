@@ -18,8 +18,10 @@ def entry(client_id: str, user: str = "u", groups: str = '["g"]') -> str:
 
 def test_parse_valid() -> None:
     entries = parse_allowlist(doc(entry(A.upper(), "alice", '["x", "y"]')))
-    assert entries[A].identity.user == "alice"
-    assert entries[A].identity.groups == ("x", "y")
+    identity = entries[A].identity
+    assert identity is not None
+    assert identity.user == "alice"
+    assert identity.groups == ("x", "y")
 
 
 @pytest.mark.parametrize(

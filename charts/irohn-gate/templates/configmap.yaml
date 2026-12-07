@@ -11,11 +11,19 @@ data:
     {{- end }}
     {{- range .Values.clients }}
 
+    {{- /* YAML reads an unquoted all-digit id as a number and mangles it. */ -}}
+    {{- if not (kindIs "string" .id) }}{{ fail "clients[].id must be a quoted string" }}{{ end }}
+
     [[clients]]
     id = {{ .id | quote }}
     {{- if .name }}
     name = {{ .name | quote }}
     {{- end }}
-    user = {{ .user | quote }}
+    {{- if eq (.mode | default "impersonate") "passthrough" }}
+    {{- if or .user .groups }}{{ fail "a passthrough client takes no user or groups" }}{{ end }}
+    mode = "passthrough"
+    {{- else }}
+    user = {{ required "clients[].user is required" .user | quote }}
     groups = [{{ range $i, $g := .groups }}{{ if $i }}, {{ end }}{{ $g | quote }}{{ end }}]
+    {{- end }}
     {{- end }}

@@ -36,6 +36,12 @@ def make_upstream(
         )
         return AsyncioReader(reader), AsyncioWriter(writer)
 
+    async def raw_connect() -> tuple[AsyncioReader, AsyncioWriter]:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), CONNECT_TIMEOUT
+        )
+        return AsyncioReader(reader), AsyncioWriter(writer)
+
     cached: list[tuple[float, str]] = []
 
     def token() -> str:
@@ -51,5 +57,9 @@ def make_upstream(
     default_port = 443 if tls else 80
     host_header = name if port == default_port else f"{name}:{port}"
     return Upstream(
-        connect=connector, host_header=host_header.encode(), token=token, pool=UpstreamPool()
+        connect=connector,
+        host_header=host_header.encode(),
+        token=token,
+        pool=UpstreamPool(),
+        raw_connect=raw_connect,
     )

@@ -62,6 +62,8 @@ class Upstream:
     host_header: bytes
     token: Callable[[], str]
     pool: UpstreamPool | None = None
+    # No TLS from the gateway: for passthrough, where the client runs TLS end to end.
+    raw_connect: Connector | None = None
 
 
 def rewrite_request_headers(
@@ -419,3 +421,41 @@ async def serve_http(
         await cw.abort()
         return
     await cw.close()
+
+
+async def serve_passthrough(
+    cr: Reader, cw: Writer, upstream_cfg: Upstream, *, client_label: str, access_log: bool
+) -> None:
+    """Copy one client connection to the fixed upstream without reading or changing it."""
+    exch = Exchange(client_label, "PASSTHROUGH", "-")
+    try:
+        if upstream_cfg.raw_connect is None:
+            raise TransportError("passthrough is not configured")
+        ur, uw = await upstream_cfg.raw_connect()
+    except (TransportError, OSError, TimeoutError) as exc:
+        log.warning("upstream connect failed: %s", exc)
+        metrics.UPSTREAM_ERRORS.inc()
+        await cw.abort()
+        return
+    metrics.UPSTREAM_CONNECTIONS.labels("new").inc()
+    try:
+        await bridge(
+            cr,
+            cw,
+            ur,
+            uw,
+            on_a_to_b=lambda n: setattr(exch, "up", exch.up + n),
+            on_b_to_a=lambda n: setattr(exch, "down", exch.down + n),
+        )
+    finally:
+        await uw.abort()
+        metrics.BYTES.labels(client_label, "to_upstream").inc(exch.up)
+        metrics.BYTES.labels(client_label, "to_client").inc(exch.down)
+        if access_log:
+            log.info(
+                "passthrough client=%s seconds=%.3f up=%d down=%d",
+                client_label,
+                time.monotonic() - exch.started,
+                exch.up,
+                exch.down,
+            )

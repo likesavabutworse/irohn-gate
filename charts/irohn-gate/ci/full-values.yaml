@@ -1,9 +1,11 @@
 # Turns on the optional templates, so CI renders them.
 clients:
-  - id: 0000000000000000000000000000000000000000000000000000000000000000
+  - id: "0000000000000000000000000000000000000000000000000000000000000000"
     name: ci
     user: ci@example.com
     groups: [ci-readonly]
+  - id: "1111111111111111111111111111111111111111111111111111111111111111"
+    mode: passthrough
 accessLog: true
 metrics:
   podMonitor:

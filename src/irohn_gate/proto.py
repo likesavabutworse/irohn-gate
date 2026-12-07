@@ -14,5 +14,6 @@ CLOSE_MESSAGES = {
 }
 
 # First byte on every stream. The gateway answers a ping with the same byte and nothing else.
+# STREAM_HTTP carries one client TCP connection: HTTP, or the client's own TLS for passthrough.
 STREAM_HTTP = b"H"
 STREAM_PING = b"P"
