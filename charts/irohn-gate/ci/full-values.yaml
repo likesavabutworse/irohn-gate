@@ -15,3 +15,7 @@ networkPolicy:
   apiServerCIDRs: [10.0.0.1/32]
 relay:
   url: https://relay.example.com
+oidc:
+  enabled: true
+  issuer: https://idp.example.com/realms/ci
+  allowedGroups: [platform]

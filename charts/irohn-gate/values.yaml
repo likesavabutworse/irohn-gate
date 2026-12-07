@@ -35,6 +35,20 @@ clients: []
 #   name: bob laptop
 #   mode: passthrough   # raw TLS to the API server; bob keeps their own Kubernetes credentials
 
+# Let other keys sign in with `irohn-gate login`. A `clients` entry for a key still wins.
+# WARNING: enabling this lets the gateway impersonate ANY user name, because RBAC cannot limit
+# user names that are not known in advance. Groups stay limited to the names listed.
+oidc:
+  enabled: false
+  issuer: ""                 # https URL, exactly as the provider states it
+  audience: irohn-gate        # the client ID at the provider
+  usernameClaim: email
+  groupsClaim: groups
+  userPrefix: "oidc:"
+  allowedGroups: []          # at least one. Only these are ever granted
+  certificateTtlSeconds: 28800
+  denySubjects: []           # `sub` or user name: refused at once, open streams closed
+
 # Refuse system:masters unless this is true. Do not enable it casually.
 allowSystemMasters: false
 
@@ -69,3 +83,5 @@ networkPolicy:
   apiServerCIDRs: []
   # kube-dns location.
   dnsNamespaceSelector: {kubernetes.io/metadata.name: kube-system}
+  # More egress rules, for example to an identity provider on a private address.
+  extraEgress: []

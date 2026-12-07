@@ -8,13 +8,25 @@
 {{- range .groups }}{{- $groups = append $groups . }}{{- end }}
 {{- end }}
 {{- end }}
+{{- if .Values.oidc.enabled }}
+{{- if not .Values.oidc.allowedGroups }}{{ fail "oidc.allowedGroups must name at least one group" }}{{ end }}
+{{- range .Values.oidc.allowedGroups }}
+{{- if hasPrefix "system:" . }}{{ fail "oidc.allowedGroups must not name system: groups" }}{{ end }}
+{{- $groups = append $groups . }}
+{{- end }}
+{{- end }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: {{ include "irohn-gate.name" . }}-impersonator
   labels: {{- include "irohn-gate.labels" . | nindent 4 }}
 rules:
-{{- if $users }}
+{{- if .Values.oidc.enabled }}
+  # OIDC user names are not known in advance, so no resourceNames: ANY user.
+  - apiGroups: [""]
+    resources: ["users"]
+    verbs: ["impersonate"]
+{{- else if $users }}
   - apiGroups: [""]
     resources: ["users"]
     verbs: ["impersonate"]

@@ -27,3 +27,17 @@ data:
     groups = [{{ range $i, $g := .groups }}{{ if $i }}, {{ end }}{{ $g | quote }}{{ end }}]
     {{- end }}
     {{- end }}
+    {{- with .Values.oidc }}
+    {{- if .enabled }}
+
+    [oidc]
+    issuer = {{ required "oidc.issuer is required" .issuer | quote }}
+    audience = {{ required "oidc.audience is required" .audience | quote }}
+    username_claim = {{ .usernameClaim | quote }}
+    groups_claim = {{ .groupsClaim | quote }}
+    user_prefix = {{ required "oidc.userPrefix is required" .userPrefix | quote }}
+    allowed_groups = {{ .allowedGroups | toJson }}
+    certificate_ttl_seconds = {{ .certificateTtlSeconds | int }}
+    deny_subjects = {{ .denySubjects | toJson }}
+    {{- end }}
+    {{- end }}
