@@ -47,6 +47,16 @@ class Writer(Protocol):
         ...
 
 
+async def read_all(reader: Reader, limit: int) -> bytes:
+    """Read to end of stream. Fail rather than buffer more than `limit` bytes."""
+    data = b""
+    while chunk := await reader.read(65536):
+        data += chunk
+        if len(data) > limit:
+            raise TransportError("message too large")
+    return data
+
+
 class IrohReader:
     def __init__(self, stream: iroh.RecvStream) -> None:
         self._stream = stream

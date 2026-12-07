@@ -10,6 +10,11 @@ File format (TOML), meant to be a GitOps-managed ConfigMap:
     [[clients]]
     id = "<64 hex characters>"
     mode = "passthrough"   # no user or groups: the client brings its own Kubernetes credentials
+
+    [oidc]                 # optional: other keys log in through an identity provider
+    issuer = "https://idp.example.com/realms/main"
+    audience = "irohn-gate"
+    allowed_groups = ["platform"]
 """
 
 import asyncio
@@ -21,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import metrics
+from .oidc import OidcConfig, OidcError, parse_config
 from .proxy import Identity
 
 log = logging.getLogger(__name__)
@@ -50,6 +56,10 @@ type Entries = dict[str, ClientEntry]
 
 
 def parse_allowlist(text: str) -> Entries:
+    return parse_document(text)[0]
+
+
+def parse_document(text: str) -> tuple[Entries, OidcConfig | None]:
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -71,7 +81,11 @@ def parse_allowlist(text: str) -> Entries:
             identity=identity,
             name=str(item.get("name", "")),
         )
-    return entries
+    try:
+        oidc = parse_config(raw["oidc"]) if "oidc" in raw else None
+    except OidcError as exc:
+        raise AllowlistError(str(exc)) from exc
+    return entries, oidc
 
 
 def _parse_identity(item: dict[str, object], where: str, allow_masters: bool) -> Identity | None:
@@ -97,9 +111,16 @@ def _parse_identity(item: dict[str, object], where: str, allow_masters: bool) ->
 class AllowlistStore:
     """Holds the current allowlist and reloads it when the file changes."""
 
-    def __init__(self, path: Path, on_removed: Callable[[set[str]], None] | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        on_removed: Callable[[set[str]], None] | None = None,
+        on_change: Callable[[], None] | None = None,
+    ) -> None:
         self._path = path
         self._on_removed = on_removed
+        self._on_change = on_change
+        self.oidc: OidcConfig | None = None
         self._text: str | None = None
         self._entries: Entries = {}
         self.reload()
@@ -123,7 +144,7 @@ class AllowlistStore:
         if text == self._text:
             return False
         try:
-            new = parse_allowlist(text)
+            new, oidc = parse_document(text)
         except AllowlistError as exc:
             if self._text is None:
                 raise
@@ -131,7 +152,7 @@ class AllowlistStore:
             metrics.ALLOWLIST_RELOADS.labels("invalid").inc()
             return False
         old = self._entries
-        self._text, self._entries = text, new
+        self._text, self._entries, self.oidc = text, new, oidc
         metrics.ALLOWLIST_CLIENTS.set(len(new))
         metrics.ALLOWLIST_RELOADS.labels("ok").inc()
         # A removed key or a changed mapping both end that key's open connections.
@@ -139,6 +160,8 @@ class AllowlistStore:
         log.info("allowlist loaded: %d clients, %d removed or changed", len(new), len(stale))
         if stale and self._on_removed is not None:
             self._on_removed(stale)
+        if self._on_change is not None:
+            self._on_change()
         return True
 
     async def watch(self, interval: float = 2.0) -> None:

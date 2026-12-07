@@ -9,6 +9,7 @@ dependencies = [
     "iroh>=1.2.0",
     "kubernetes-asyncio>=37.3.0",
     "prometheus-client>=0.26.0",
+    "pyjwt[crypto]>=2.15.1",
     "python-json-logger>=4.2.0",
     "pyyaml>=6.0.4",
 ]

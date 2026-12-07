@@ -2,11 +2,20 @@
 
 import asyncio
 import contextlib
+import json
 import logging
+from pathlib import Path
 
 import iroh
 
-from .proto import ALPN, CLOSE_MESSAGES, STREAM_HTTP, STREAM_PING
+from .proto import (
+    ALPN,
+    CLOSE_MESSAGES,
+    MAX_LOGIN_MESSAGE,
+    STREAM_CERTIFICATE,
+    STREAM_HTTP,
+    STREAM_PING,
+)
 from .streams import (
     AsyncioReader,
     AsyncioWriter,
@@ -15,6 +24,7 @@ from .streams import (
     TransportError,
     bridge,
     describe,
+    read_all,
     wrap_bi,
 )
 
@@ -25,6 +35,22 @@ DIAL_TIMEOUT = 8.0
 
 class TunnelError(Exception):
     """The tunnel is not usable. The message is shown to the kubectl user."""
+
+
+async def exchange(conn: iroh.Connection, kind: bytes, message: str) -> dict[str, object]:
+    """Send one login message and return the gateway's answer."""
+    try:
+        reader, writer = wrap_bi(await conn.open_bi())
+        await writer.write(kind + message.encode())
+        await writer.finish()
+        answer = json.loads(await read_all(reader, MAX_LOGIN_MESSAGE))
+    except (iroh.IrohError, TransportError, ValueError) as exc:
+        raise TunnelError(f"the gateway did not answer the login: {describe(exc)}") from exc
+    if not isinstance(answer, dict):
+        raise TunnelError("the gateway sent an unusable answer")
+    if error := answer.get("error"):
+        raise TunnelError(f"login refused: {error}. Run irohn-gate login")
+    return {str(key): value for key, value in answer.items()}
 
 
 class Tunnel:
@@ -38,7 +64,10 @@ class Tunnel:
         heartbeat_interval: float = 3.0,
         heartbeat_timeout: float = 3.0,
         heartbeat_misses: int = 2,
+        certificate_file: Path | None = None,
     ) -> None:
+        # Read on every dial, so a new login applies without a restart.
+        self._certificate_file = certificate_file
         self._endpoint = endpoint
         self._gateway = gateway
         self._conn: iroh.Connection | None = None
@@ -112,8 +141,20 @@ class Tunnel:
     async def _connection(self, *, fresh: bool = False) -> iroh.Connection:
         async with self._lock:
             if fresh or self._conn is None or self._conn.close_reason() is not None:
-                self._conn = await self._dial()
+                conn = await self._dial()
+                await self._present_certificate(conn)
+                self._conn = conn
             return self._conn
+
+    async def _present_certificate(self, conn: iroh.Connection) -> None:
+        path = self._certificate_file
+        if path is None or not path.exists():
+            return
+        certificate = path.read_text().strip()
+        try:
+            await asyncio.wait_for(exchange(conn, STREAM_CERTIFICATE, certificate), DIAL_TIMEOUT)
+        except TimeoutError as exc:
+            raise TunnelError("the gateway did not answer the login in time") from exc
 
     async def open(self) -> tuple[IrohReader, IrohWriter]:
         """Open a stream. Redial once if the shared connection turns out to be dead."""

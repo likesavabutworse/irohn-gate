@@ -44,6 +44,9 @@ UPSTREAM_RETRIES = Counter(
 )
 UPSTREAM_IDLE = Gauge("irohn_gate_upstream_idle_connections", "Idle pooled API server connections")
 UPSTREAM_ERRORS = Counter("irohn_gate_upstream_errors", "Failed connections to the API server")
+ENROLLMENTS = Counter(
+    "irohn_gate_enrollments_total", "OIDC logins by result", ["result"], registry=REGISTRY
+)
 REVOCATIONS = Counter("irohn_gate_revocations", "Connections closed because the allowlist changed")
 ALLOWLIST_CLIENTS = Gauge("irohn_gate_allowlist_clients", "Clients in the allowlist")
 ALLOWLIST_RELOADS = Counter(

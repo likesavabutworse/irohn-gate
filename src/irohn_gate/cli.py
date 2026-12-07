@@ -24,6 +24,7 @@ from .keys import endpoint_id_of, generate_key_file, load_secret_bytes
 from .kube import KubeLeaseClient
 from .kubeconfig import default_source, kubeconfig, passthrough_kubeconfig
 from .leader import LeaderElector, LeaseConfig
+from .oidc import TokenVerifier, signing_key
 from .proto import ALPN
 from .upstream import SA_DIR, make_upstream
 
@@ -134,7 +135,12 @@ async def _run_gateway(args: argparse.Namespace) -> None:
         for gateway in running:
             gateway.revoke(ids)
 
-    store = AllowlistStore(args.allowlist, on_removed=revoke)
+    def recheck() -> None:
+        for gateway in running:
+            gateway.recheck()
+
+    store = AllowlistStore(args.allowlist, on_removed=revoke, on_change=recheck)
+    verifier = TokenVerifier()
     # A log record, not print: in JSON mode every line on both streams must be JSON.
     gateway_id = endpoint_id_of(secret)
     log.info("gateway endpoint id %s", gateway_id, extra={"endpoint_id": gateway_id})
@@ -176,6 +182,8 @@ async def _run_gateway(args: argparse.Namespace) -> None:
             upstream,
             fence=elector.holds_lease if elector else lambda: True,
             access_log=args.access_log,
+            signing_key=signing_key(secret),
+            verifier=verifier,
         )
         running.append(gateway)
         try:
