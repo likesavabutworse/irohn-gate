@@ -59,6 +59,8 @@ class KubeLeaseClient:
         self._token_file = token_file
         self._token_at = 0.0
         if token_file is not None:
+            # The library skips the refresh hook unless the key already exists.
+            self._config.api_key["BearerToken"] = ""
             self._config.api_key_prefix["BearerToken"] = "Bearer"
             self._config.refresh_api_key_hook = self._refresh_token
         self._client: ApiClient | None = None

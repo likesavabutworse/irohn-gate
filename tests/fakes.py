@@ -130,8 +130,13 @@ def body_of(response: bytes) -> bytes:
     return response.split(b"\r\n\r\n", 1)[1]
 
 
-async def start_fake_lease_api() -> tuple[asyncio.Server, int, dict[str, dict[str, Any]]]:
-    """A fake coordination.k8s.io Lease API with resourceVersion conflict checks."""
+async def start_fake_lease_api(
+    require_token: str | None = None,
+) -> tuple[asyncio.Server, int, dict[str, dict[str, Any]]]:
+    """A fake coordination.k8s.io Lease API with resourceVersion conflict checks.
+
+    With `require_token`, requests without that bearer token get 401, like a real API server.
+    """
     store: dict[str, dict[str, Any]] = {}
     counter = [0]
 
@@ -147,7 +152,11 @@ async def start_fake_lease_api() -> tuple[asyncio.Server, int, dict[str, dict[st
             body = json.loads(raw) if raw else {}
             status, payload = 404, {"kind": "Status", "code": 404}
             name = path.rsplit("/", 1)[-1]
-            if method == "GET" and name in store:
+            if require_token is not None and headers.get("authorization") != [
+                f"Bearer {require_token}"
+            ]:
+                status, payload = 401, {"kind": "Status", "code": 401}
+            elif method == "GET" and name in store:
                 status, payload = 200, store[name]
             elif method == "POST" and path.endswith("/leases"):
                 name = body["metadata"]["name"]

@@ -3,10 +3,11 @@
 import asyncio
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import override
 
 import pytest
-from kubernetes_asyncio.client import V1Lease
+from kubernetes_asyncio.client import V1Lease, V1ObjectMeta
 
 from irohn_gate.kube import KubeLeaseClient, LeaseError
 from irohn_gate.leader import LeaderElector, LeaseConfig
@@ -163,5 +164,23 @@ def test_leader_failure_in_work_propagates() -> None:
             await elector.run(broken)
         await kube.close()
         server.close()
+
+    run(scenario())
+
+
+def test_lease_client_sends_the_service_account_token(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        server, port, store = await start_fake_lease_api(require_token="tok-1")  # noqa: S106
+        token_file = tmp_path / "token"
+        token_file.write_text("tok-1\n")
+        kube = KubeLeaseClient("127.0.0.1", port, tls=False, token_file=token_file)
+        try:
+            lease = V1Lease(metadata=V1ObjectMeta(name="gate", namespace="ns"))
+            assert await kube.create("ns", lease)
+            assert "gate" in store
+            assert await kube.read("gate", "ns") is not None
+        finally:
+            await kube.close()
+            server.close()
 
     run(scenario())
